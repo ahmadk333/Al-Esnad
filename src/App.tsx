@@ -121,17 +121,12 @@ function Shell() {
   useEffect(() => {
     const handleOpenPreview = () => {
       if (!user) return;
-      if (document.body.classList.contains('printing-modal')) {
-        window.print();
-        return;
-      }
       setPrintPreviewOpen(true);
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'p') {
         if (!user) return;
-        if (document.body.classList.contains('printing-modal')) return;
         e.preventDefault();
         setPrintPreviewOpen(true);
       }

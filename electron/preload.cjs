@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('alEsnadDesktop', {
   checkForUpdates: () => ipcRenderer.invoke('updater:check'),
   downloadUpdate: () => ipcRenderer.invoke('updater:download'),
   installUpdate: () => ipcRenderer.invoke('updater:install'),
+  savePdf: (options) => ipcRenderer.invoke('print:save-pdf', options),
   onUpdateStatus: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const handler = (_event, payload) => callback(payload);

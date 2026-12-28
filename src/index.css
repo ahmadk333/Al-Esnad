@@ -108,6 +108,15 @@ html[data-density="compact"] main table thead th {
     margin: 10mm 12mm;
   }
 
+  /* Keep all table header tints, payroll/attendance badges, gold accents, and row colors in print & PDF */
+  *,
+  *::before,
+  *::after {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+
   html,
   body,
   #root {

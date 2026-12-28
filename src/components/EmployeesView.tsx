@@ -470,7 +470,7 @@ export function EmployeesView() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => window.print()}
+                    onClick={openPrintPreview}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
                   >
                     <Printer className="w-3.5 h-3.5" />

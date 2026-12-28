@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -221,6 +221,49 @@ function registerUpdaterIpc() {
   ipcMain.handle('updater:install', () => {
     if (!autoUpdater || !updaterReady) return;
     autoUpdater.quitAndInstall(false, true);
+  });
+
+  ipcMain.handle('print:save-pdf', async (_event, options) => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { ok: false, error: 'Window is not available.' };
+    }
+    try {
+      const opts = options && typeof options === 'object' ? options : {};
+      const rawTitle = typeof opts.title === 'string' && opts.title.trim() ? opts.title.trim() : 'Al-Esnad-Report';
+      const safeName = rawTitle.replace(/[<>:"/\\|?*\x00-\x1f]+/g, '-').replace(/-+/g, '-').slice(0, 80);
+      const dateStr = new Date().toISOString().slice(0, 10);
+
+      const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+        title: 'Save as PDF',
+        defaultPath: path.join(app.getPath('documents'), `${safeName}-${dateStr}.pdf`),
+        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+      });
+
+      if (canceled || !filePath) {
+        return { ok: false, cancelled: true };
+      }
+
+      const pdfData = await mainWindow.webContents.printToPDF({
+        printBackground: true,
+        landscape: Boolean(opts.landscape),
+        pageSize: opts.paperSize === 'Letter' ? 'Letter' : 'A4',
+        preferCSSPageSize: false,
+        margins: {
+          top: 0.4,
+          bottom: 0.4,
+          left: 0.47,
+          right: 0.47,
+        },
+      });
+
+      fs.writeFileSync(filePath, pdfData);
+      return { ok: true, filePath };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err && err.message ? String(err.message) : 'Failed to save PDF.',
+      };
+    }
   });
 }
 

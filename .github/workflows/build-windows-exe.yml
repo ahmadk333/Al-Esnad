@@ -52,6 +52,9 @@ jobs:
             " "$RAW_VER"
           fi
 
+          APP_VERSION=$(node -p "require('./package.json').version")
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
           node -e "
             const fs = require('fs');
             const cfg = {
@@ -83,10 +86,28 @@ jobs:
         shell: bash
         run: npm install --no-save --legacy-peer-deps electron electron-builder
 
-      - name: Build & publish Windows installer to GitHub Releases
+      - name: Build Windows installer & update metadata
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npx electron-builder --config electron/electron-builder.ci.json --win --publish always
-          ls -la release
+          npx electron-builder --config electron/electron-builder.ci.json --win --publish never
+          echo "=== Built files in release/ ==="
+          ls -lh release
+          test -f release/latest.yml || (echo "ERROR: release/latest.yml was not generated!" && exit 1)
+          echo "=== release/latest.yml ==="
+          cat release/latest.yml
+
+      - name: Publish live GitHub Release with Setup EXE, Portable EXE, and latest.yml
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: ${{ env.APP_VERSION }}
+          draft: false
+          prerelease: false
+          make_latest: 'true'
+          files: |
+            release/Al-Esnad-Transportation-Setup-*.exe
+            release/Al-Esnad-Transportation-Setup-*.exe.blockmap
+            release/Al-Esnad-Transportation-Portable-*.exe
+            release/latest.yml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

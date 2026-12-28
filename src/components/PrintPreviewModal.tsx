@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Minus, Plus, Printer, RotateCw, X } from 'lucide-react';
+import { FileDown, Loader2, Minus, Plus, Printer, RotateCw, X } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import { applyAppearanceSettings } from '../utils/branding';
@@ -34,11 +34,12 @@ function updatePrintPageRule(paper: PaperOption, orientation: OrientationOption)
 }
 
 export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalProps) {
-  const { settings } = useWorkspace();
+  const { settings, showToast } = useWorkspace();
   const { t, isAr } = useLanguage();
   const [paper, setPaper] = useState<PaperOption>(settings.paperSize === 'Letter' ? 'Letter' : 'A4');
   const [orientation, setOrientation] = useState<OrientationOption>('portrait');
   const [zoom, setZoom] = useState<number>(85);
+  const [savingPdf, setSavingPdf] = useState(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [sheetHeightPx, setSheetHeightPx] = useState<number>(0);
@@ -58,22 +59,33 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
     };
   }, [open, paper, orientation, settings]);
 
-  // Clone the visible <main> content cleanly into the preview paper sheet
+  // Clone either the open document modal (payslip/voucher/invoice) or the active page <main>
   useEffect(() => {
     if (!open || !contentRef.current) return;
-    const mainEl = document.querySelector('main');
-    if (!mainEl) return;
+    const modalSheet = document.body.classList.contains('printing-modal')
+      ? document.querySelector<HTMLElement>('.print-modal-root .print-sheet')
+      : null;
+    const sourceEl = modalSheet ?? document.querySelector<HTMLElement>('main');
+    if (!sourceEl) return;
 
-    const clone = mainEl.cloneNode(true) as HTMLElement;
+    const clone = sourceEl.cloneNode(true) as HTMLElement;
     clone.className = 'w-full max-w-none p-0 m-0 bg-white text-slate-900';
     clone.style.padding = '0';
     clone.style.margin = '0';
     clone.style.maxWidth = '100%';
+    clone.style.maxHeight = 'none';
     clone.style.width = '100%';
+    clone.style.overflow = 'visible';
+    clone.style.border = 'none';
+    clone.style.boxShadow = 'none';
     clone.style.background = '#ffffff';
 
     clone.querySelectorAll('script').forEach((el) => el.remove());
     clone.querySelectorAll('.no-print').forEach((el) => el.remove());
+    if (!modalSheet) {
+      // Keep only the active document when previewing a normal page
+      clone.querySelectorAll('.print-modal-root').forEach((el) => el.remove());
+    }
 
     clone.querySelectorAll<HTMLElement>('.print-only').forEach((el) => {
       el.style.display = 'block';
@@ -97,7 +109,6 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
 
     contentRef.current.replaceChildren(clone);
 
-    // Measure sheet natural height so the scaled wrapper scrolls cleanly
     const measure = () => {
       if (sheetRef.current) {
         setSheetHeightPx(sheetRef.current.scrollHeight);
@@ -129,6 +140,7 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
   const minHeightPx = Math.round(heightMm * MM_TO_PX);
   const scale = zoom / 100;
   const effectiveHeightPx = Math.max(sheetHeightPx, minHeightPx);
+  const canNativeSavePdf = Boolean(window.alEsnadDesktop?.isDesktopApp && window.alEsnadDesktop.savePdf);
 
   const handleZoomOut = () => {
     const prev = [...ZOOM_STEPS].reverse().find((z) => z < zoom);
@@ -146,9 +158,32 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
     window.print();
   };
 
+  const handleSavePdf = async () => {
+    if (!window.alEsnadDesktop?.savePdf) {
+      handlePrintNow();
+      return;
+    }
+    setSavingPdf(true);
+    updatePrintPageRule(paper, orientation);
+    try {
+      const result = await window.alEsnadDesktop.savePdf({
+        title,
+        paperSize: paper,
+        landscape: orientation === 'landscape',
+      });
+      if (result.ok) {
+        showToast(t('PDF saved with full colors.', 'تم حفظ ملف PDF بجميع الألوان.'));
+      } else if (!result.cancelled) {
+        showToast(result.error || t('Could not save PDF.', 'تعذر حفظ ملف PDF.'), 'error');
+      }
+    } finally {
+      setSavingPdf(false);
+    }
+  };
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-[1px] flex flex-col no-print"
+      className="fixed inset-0 z-[60] bg-slate-900/75 backdrop-blur-[1px] flex flex-col no-print"
       role="dialog"
       aria-modal="true"
       aria-label={t('Print Preview', 'معاينة الطباعة')}
@@ -166,8 +201,8 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
             </div>
             <div className="text-[11px] text-slate-400 hidden sm:block">
               {t(
-                'Check the layout before sending to your printer or saving as PDF',
-                'راجع تنسيق الصفحة قبل الإرسال إلى الطابعة أو الحفظ كملف PDF'
+                'Colors are preserved automatically when printing or saving as PDF',
+                'يتم الحفاظ على الألوان تلقائياً عند الطباعة أو الحفظ كملف PDF'
               )}
             </div>
           </div>
@@ -223,6 +258,19 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
             </button>
           </div>
 
+          {/* Native Save PDF (full color guaranteed in Windows EXE) */}
+          {canNativeSavePdf && (
+            <button
+              type="button"
+              disabled={savingPdf}
+              onClick={() => void handleSavePdf()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg cursor-pointer whitespace-nowrap disabled:opacity-60"
+            >
+              {savingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileDown className="w-3.5 h-3.5" />}
+              {t('Save PDF', 'حفظ PDF')}
+            </button>
+          )}
+
           {/* Print Now */}
           <button
             type="button"
@@ -268,6 +316,8 @@ export function PrintPreviewModal({ open, title, onClose }: PrintPreviewModalPro
               padding: '10mm 12mm',
               transform: `scale(${scale})`,
               transformOrigin: 'top left',
+              printColorAdjust: 'exact',
+              WebkitPrintColorAdjust: 'exact',
             }}
             className="bg-white text-slate-900 shadow-2xl rounded-xs border border-slate-200 overflow-hidden"
           >
