@@ -36,15 +36,6 @@ jobs:
           echo "OWNER=$OWNER" >> "$GITHUB_ENV"
           echo "REPO=$REPO" >> "$GITHUB_ENV"
 
-          node -e "
-            const fs = require('fs');
-            fs.writeFileSync('electron/update-config.json', JSON.stringify({
-              provider: 'github',
-              owner: process.env.OWNER,
-              repo: process.env.REPO,
-            }, null, 2) + '\n');
-          "
-
           RAW_VER=""
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             RAW_VER="${GITHUB_REF#refs/tags/v}"
@@ -60,6 +51,25 @@ jobs:
               fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
             " "$RAW_VER"
           fi
+
+          node -e "
+            const fs = require('fs');
+            const cfg = {
+              provider: 'github',
+              owner: process.env.OWNER,
+              repo: process.env.REPO,
+            };
+            fs.writeFileSync('electron/update-config.json', JSON.stringify(cfg, null, 2) + '\n');
+
+            const builderCfg = JSON.parse(fs.readFileSync('electron/electron-builder.json', 'utf8'));
+            builderCfg.publish = [{
+              provider: 'github',
+              owner: process.env.OWNER,
+              repo: process.env.REPO,
+              releaseType: 'release',
+            }];
+            fs.writeFileSync('electron/electron-builder.ci.json', JSON.stringify(builderCfg, null, 2) + '\n');
+          "
 
       - name: Install dependencies
         shell: bash
@@ -78,7 +88,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          npx electron-builder --config electron/electron-builder.json --win --publish always \
-            -c.publish.provider=github \
-            -c.publish.owner="$OWNER" \
-            -c.publish.repo="$REPO"
+          npx electron-builder --config electron/electron-builder.ci.json --win --publish always
+          ls -la release

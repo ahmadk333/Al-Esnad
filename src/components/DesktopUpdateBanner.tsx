@@ -54,7 +54,7 @@ export function DesktopUpdateBanner() {
 
   return (
     <div
-      className={`fixed top-4 ${isAr ? 'left-4' : 'right-4'} z-50 w-[min(92vw,380px)] rounded-xl border border-[#A17A28]/40 bg-[#1E2430] text-white shadow-2xl p-4 no-print`}
+      className={`fixed top-[72px] ${isAr ? 'left-4' : 'right-4'} z-50 w-[min(92vw,380px)] rounded-xl border border-[#A17A28]/40 bg-[#1E2430] text-white shadow-2xl p-4 no-print`}
       role="status"
       aria-live="polite"
     >
@@ -190,10 +190,11 @@ export function DesktopUpdateBanner() {
             <>
               <div className="text-sm font-semibold">{t('Update check failed', 'تعذر التحقق من التحديثات')}</div>
               <div className="text-xs text-slate-300 mt-0.5 break-words">
-                {t(
-                  'Check your internet connection and try again.',
-                  'تحقق من اتصال الإنترنت وحاول مرة أخرى.'
-                )}
+                {payload.message ||
+                  t(
+                    'Check your internet connection and try again.',
+                    'تحقق من اتصال الإنترنت وحاول مرة أخرى.'
+                  )}
               </div>
               <div className="flex items-center gap-2 mt-2.5">
                 <button

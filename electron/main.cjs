@@ -81,6 +81,22 @@ function sendUpdateStatus(payload) {
   }
 }
 
+function formatUpdaterError(err) {
+  const raw = err && err.message ? String(err.message) : '';
+  const lower = raw.toLowerCase();
+  if (lower.includes('enotfound') || lower.includes('econnrefused') || lower.includes('err_internet_disconnected') || lower.includes('etimedout') || lower.includes('network')) {
+    return 'No internet connection. Please check your internet and try again.';
+  }
+  if (lower.includes('404') || lower.includes('cannot find latest.yml') || lower.includes('no published versions')) {
+    return 'No published release found on GitHub yet. Make sure the repo is Public and the Release is published (not Draft).';
+  }
+  if (lower.includes('401') || lower.includes('403') || lower.includes('406')) {
+    return 'GitHub blocked the update check. Make sure your repository visibility is set to Public.';
+  }
+  const clean = raw.replace(/\s+/g, ' ').trim().slice(0, 160);
+  return clean || 'Could not check for updates. Please try again.';
+}
+
 function initAutoUpdater() {
   if (!autoUpdater || updaterReady) return;
   const cfg = readUpdateConfig();
@@ -137,7 +153,7 @@ function initAutoUpdater() {
     if (manualUpdateCheck) {
       sendUpdateStatus({
         status: 'error',
-        message: err && err.message ? String(err.message) : 'Could not check for updates.',
+        message: formatUpdaterError(err),
       });
     }
     manualUpdateCheck = false;
@@ -146,6 +162,16 @@ function initAutoUpdater() {
 
 async function triggerUpdateCheck(isManual) {
   manualUpdateCheck = Boolean(isManual);
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    if (isManual) {
+      sendUpdateStatus({
+        status: 'error',
+        message: 'Auto-update only works with the installed Setup version, not the Portable EXE.',
+      });
+    }
+    manualUpdateCheck = false;
+    return;
+  }
   if (!app.isPackaged || !autoUpdater) {
     if (isManual) {
       sendUpdateStatus({ status: 'unconfigured' });
@@ -167,7 +193,7 @@ async function triggerUpdateCheck(isManual) {
     if (isManual) {
       sendUpdateStatus({
         status: 'error',
-        message: err && err.message ? String(err.message) : 'Could not check for updates.',
+        message: formatUpdaterError(err),
       });
     }
     manualUpdateCheck = false;
@@ -187,7 +213,7 @@ function registerUpdaterIpc() {
       manualUpdateCheck = true;
       sendUpdateStatus({
         status: 'error',
-        message: err && err.message ? String(err.message) : 'Download failed.',
+        message: formatUpdaterError(err),
       });
       manualUpdateCheck = false;
     }
