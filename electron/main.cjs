@@ -1,0 +1,445 @@
+const { app, BrowserWindow, ipcMain, Menu, shell } = require('electron');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+let autoUpdater = null;
+try {
+  ({ autoUpdater } = require('electron-updater'));
+} catch {
+  autoUpdater = null;
+}
+
+const APP_TITLE = 'Al Esnad Transportation';
+const PREFERRED_PORT = 4173;
+const DIST_DIR = path.join(__dirname, '..', 'dist');
+const ICON_PATH =
+  process.platform === 'win32'
+    ? path.join(__dirname, 'icon.ico')
+    : path.join(DIST_DIR, 'pwa-512x512.png');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+};
+
+const AUTH_POPUP_HOSTS = new Set([
+  'accounts.google.com',
+  'starlit-union-b3x0l.firebaseapp.com',
+  'apis.google.com',
+]);
+
+let mainWindow = null;
+let localServer = null;
+let updaterReady = false;
+let manualUpdateCheck = false;
+
+function readUpdateConfig() {
+  try {
+    const cfgPath = path.join(__dirname, 'update-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (
+      parsed &&
+      typeof parsed.owner === 'string' &&
+      parsed.owner.trim() &&
+      typeof parsed.repo === 'string' &&
+      parsed.repo.trim()
+    ) {
+      return {
+        provider: 'github',
+        owner: parsed.owner.trim(),
+        repo: parsed.repo.trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function sendUpdateStatus(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('update-status', {
+      ...payload,
+      currentVersion: app.getVersion(),
+      manual: manualUpdateCheck,
+    });
+  }
+}
+
+function initAutoUpdater() {
+  if (!autoUpdater || updaterReady) return;
+  const cfg = readUpdateConfig();
+  const hasAppUpdateYml = fs.existsSync(path.join(process.resourcesPath || '', 'app-update.yml'));
+
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  if (cfg) {
+    autoUpdater.setFeedURL(cfg);
+  }
+
+  if (!cfg && !hasAppUpdateYml) {
+    // No release repository configured yet; stay quiet on startup.
+    return;
+  }
+
+  updaterReady = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    sendUpdateStatus({ status: 'checking' });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    sendUpdateStatus({
+      status: 'available',
+      version: info && info.version ? String(info.version) : '',
+    });
+  });
+
+  autoUpdater.on('update-not-available', () => {
+    if (manualUpdateCheck) {
+      sendUpdateStatus({ status: 'not-available' });
+    }
+    manualUpdateCheck = false;
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    sendUpdateStatus({
+      status: 'downloading',
+      percent: Math.round(Number(progress && progress.percent) || 0),
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    manualUpdateCheck = false;
+    sendUpdateStatus({
+      status: 'downloaded',
+      version: info && info.version ? String(info.version) : '',
+    });
+  });
+
+  autoUpdater.on('error', (err) => {
+    if (manualUpdateCheck) {
+      sendUpdateStatus({
+        status: 'error',
+        message: err && err.message ? String(err.message) : 'Could not check for updates.',
+      });
+    }
+    manualUpdateCheck = false;
+  });
+}
+
+async function triggerUpdateCheck(isManual) {
+  manualUpdateCheck = Boolean(isManual);
+  if (!app.isPackaged || !autoUpdater) {
+    if (isManual) {
+      sendUpdateStatus({ status: 'unconfigured' });
+    }
+    manualUpdateCheck = false;
+    return;
+  }
+  initAutoUpdater();
+  if (!updaterReady) {
+    if (isManual) {
+      sendUpdateStatus({ status: 'unconfigured' });
+    }
+    manualUpdateCheck = false;
+    return;
+  }
+  try {
+    await autoUpdater.checkForUpdates();
+  } catch (err) {
+    if (isManual) {
+      sendUpdateStatus({
+        status: 'error',
+        message: err && err.message ? String(err.message) : 'Could not check for updates.',
+      });
+    }
+    manualUpdateCheck = false;
+  }
+}
+
+function registerUpdaterIpc() {
+  ipcMain.handle('updater:get-version', () => app.getVersion());
+  ipcMain.handle('updater:check', async () => {
+    await triggerUpdateCheck(true);
+  });
+  ipcMain.handle('updater:download', async () => {
+    if (!autoUpdater || !updaterReady) return;
+    try {
+      await autoUpdater.downloadUpdate();
+    } catch (err) {
+      manualUpdateCheck = true;
+      sendUpdateStatus({
+        status: 'error',
+        message: err && err.message ? String(err.message) : 'Download failed.',
+      });
+      manualUpdateCheck = false;
+    }
+  });
+  ipcMain.handle('updater:install', () => {
+    if (!autoUpdater || !updaterReady) return;
+    autoUpdater.quitAndInstall(false, true);
+  });
+}
+
+function createStaticServer() {
+  const distRoot = path.resolve(DIST_DIR);
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = (req.url || '/').split('?')[0].split('#')[0];
+    let safeRelPath;
+    try {
+      safeRelPath = decodeURIComponent(reqUrl);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+
+    if (safeRelPath === '/' || safeRelPath === '') {
+      safeRelPath = '/index.html';
+    }
+
+    const candidate = path.resolve(distRoot, `.${safeRelPath}`);
+    const isInsideDist = candidate === distRoot || candidate.startsWith(distRoot + path.sep);
+
+    if (!isInsideDist) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    let targetFile = candidate;
+    if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
+      const ext = path.extname(targetFile);
+      if (ext) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
+      targetFile = path.join(distRoot, 'index.html');
+    }
+
+    const ext = path.extname(targetFile).toLowerCase();
+    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+
+    fs.readFile(targetFile, (err, content) => {
+      if (err) {
+        res.writeHead(500);
+        res.end('Internal Server Error');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': contentType });
+      res.end(content);
+    });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => {
+      if (err && err.code === 'EADDRINUSE') {
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address();
+          resolve({ server, port: addr.port });
+        });
+      } else {
+        reject(err);
+      }
+    });
+
+    server.listen(PREFERRED_PORT, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+function isAllowedAuthPopup(urlString) {
+  try {
+    const parsed = new URL(urlString);
+    return parsed.protocol === 'https:' && AUTH_POPUP_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isSafeExternalUrl(urlString) {
+  try {
+    const parsed = new URL(urlString);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function buildAppMenu() {
+  const template = [
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'Print Page',
+          accelerator: 'CmdOrCtrl+P',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              void mainWindow.webContents.executeJavaScript(
+                "window.dispatchEvent(new CustomEvent('al-esnad-open-print-preview'))"
+              );
+            }
+          },
+        },
+        { type: 'separator' },
+        { role: 'quit', label: 'Exit' },
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    {
+      label: 'Window',
+      submenu: [{ role: 'minimize' }, { role: 'close' }],
+    },
+    {
+      label: 'Help',
+      submenu: [
+        {
+          label: 'Check for Updates...',
+          click: () => {
+            void triggerUpdateCheck(true);
+          },
+        },
+        { type: 'separator' },
+        {
+          label: `Version ${app.getVersion()}`,
+          enabled: false,
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+async function createMainWindow() {
+  if (!fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
+    throw new Error('Production build not found in dist/. Run "npm run build" first.');
+  }
+
+  const started = await createStaticServer();
+  localServer = started.server;
+  const startUrl = `http://127.0.0.1:${started.port}/`;
+
+  mainWindow = new BrowserWindow({
+    width: 1366,
+    height: 860,
+    minWidth: 960,
+    minHeight: 640,
+    title: APP_TITLE,
+    icon: fs.existsSync(ICON_PATH) ? ICON_PATH : undefined,
+    backgroundColor: '#1E2430',
+    autoHideMenuBar: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedAuthPopup(url)) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: 520,
+          height: 680,
+          title: `${APP_TITLE} — Sign In`,
+          autoHideMenuBar: true,
+          webPreferences: {
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+      };
+    }
+
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
+  await mainWindow.loadURL(startUrl);
+}
+
+app.setName(APP_TITLE);
+// Prevents corrupted rainbow/blocky PNG downscaling on certain Windows GPUs/drivers.
+app.commandLine.appendSwitch('disable-gpu-rasterization');
+
+app.whenReady().then(async () => {
+  registerUpdaterIpc();
+  buildAppMenu();
+  await createMainWindow();
+
+  // Quietly check for updates shortly after launch (never blocks offline use)
+  setTimeout(() => {
+    void triggerUpdateCheck(false);
+  }, 5000);
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      void createMainWindow();
+    }
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (localServer) {
+    localServer.close();
+    localServer = null;
+  }
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

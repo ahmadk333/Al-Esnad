@@ -1,0 +1,50 @@
+{
+  "appId": "com.alesnad.transportation",
+  "productName": "Al Esnad Transportation",
+  "copyright": "Copyright © Al Esnad For Transportation Co. Ltd",
+  "directories": {
+    "output": "release"
+  },
+  "extraMetadata": {
+    "main": "electron/main.cjs",
+    "author": "Al Esnad For Transportation Co. Ltd",
+    "description": "Fleet, driver, trip, payroll, attendance, voucher, invoice, penalty, and quotation desktop software."
+  },
+  "files": [
+    "dist/**/*",
+    "electron/main.cjs",
+    "electron/preload.cjs",
+    "electron/update-config.json",
+    "electron/icon.ico",
+    "package.json"
+  ],
+  "win": {
+    "icon": "electron/icon.ico",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      },
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Al Esnad Transportation",
+    "artifactName": "Al-Esnad-Transportation-Setup-${version}.exe"
+  },
+  "portable": {
+    "artifactName": "Al-Esnad-Transportation-Portable-${version}.exe"
+  },
+  "mac": {
+    "icon": "public/pwa-512x512.png",
+    "category": "public.app-category.business",
+    "target": ["dmg"]
+  }
+}

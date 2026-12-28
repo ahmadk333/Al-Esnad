@@ -1,0 +1,6 @@
+{
+  "name": "Al Esnad Transportation",
+  "description": "Integrated fleet, driver, trip, employee, attendance, cash voucher, penalty, traffic violation, customer car, and quotation management platform for Al Esnad For Transportation Co. Ltd (شركة الإسناد للنقليات المحدودة).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

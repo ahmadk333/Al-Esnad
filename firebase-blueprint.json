@@ -1,0 +1,327 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Al Esnad Transportation company workspace metadata and ownership.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyNameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "companyNameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "headOffice": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "seededFromPdf": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "companyNameEn", "companyNameAr", "headOffice", "seededFromPdf", "createdAt", "updatedAt"]
+    },
+    "Driver": {
+      "title": "Driver",
+      "description": "Active or former fleet driver record with vehicle assignment.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "driverNo": { "type": "string", "maxLength": 24 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameAr": { "type": "string", "maxLength": 120 },
+        "iqamaNo": { "type": "string", "maxLength": 32 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "carType": { "type": "string", "maxLength": 64 },
+        "plateNo": { "type": "string", "maxLength": 48 },
+        "plateAr": { "type": "string", "maxLength": 48 },
+        "branch": { "type": "string", "maxLength": 48 },
+        "joiningDate": { "type": "string", "maxLength": 24 },
+        "leftDate": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["Current", "Left"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "nameEn", "branch", "status", "createdAt", "updatedAt"]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Dispatch trip log linked to a fleet driver.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tripNo": { "type": "string", "maxLength": 24 },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "departureDate": { "type": "string", "maxLength": 24 },
+        "deliveryDate": { "type": "string", "maxLength": 24 },
+        "origin": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "destination": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cargo": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["Scheduled", "In Transit", "Completed", "Cancelled"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "driverId", "driverName", "origin", "destination", "status", "createdAt", "updatedAt"]
+    },
+    "Employee": {
+      "title": "Employee",
+      "description": "Office staff member and payroll profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "serialNo": { "type": "number" },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "nameAr": { "type": "string", "maxLength": 140 },
+        "designationEn": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "designationAr": { "type": "string", "maxLength": 80 },
+        "iqamaNo": { "type": "string", "maxLength": 32 },
+        "mobile": { "type": "string", "maxLength": 32 },
+        "dateOfBirth": { "type": "string", "maxLength": 24 },
+        "joiningDate": { "type": "string", "maxLength": 24 },
+        "branch": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "basicSalary": { "type": "number" },
+        "allowances": { "type": "number" },
+        "deductions": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "nameEn", "designationEn", "branch", "basicSalary", "allowances", "deductions", "createdAt", "updatedAt"]
+    },
+    "AttendanceSheet": {
+      "title": "AttendanceSheet",
+      "description": "Monthly office attendance matrix keyed by YYYY-MM.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "monthKey": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "records": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "monthKey", "records", "createdAt", "updatedAt"]
+    },
+    "Voucher": {
+      "title": "Voucher",
+      "description": "Bilingual exchange order payment voucher and cash ledger row.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "voucherNo": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "monthKey": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[0-9]{4}-[0-9]{2}$" },
+        "paidToEn": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "paidToAr": { "type": "string", "maxLength": 140 },
+        "descriptionEn": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "descriptionAr": { "type": "string", "maxLength": 240 },
+        "invoiceNo": { "type": "string", "maxLength": 48 },
+        "paymentMethod": { "type": "string", "enum": ["Cash", "Bank Transfer", "Cheque"] },
+        "amount": { "type": "number" },
+        "preparedBy": { "type": "string", "maxLength": 120 },
+        "source": { "type": "string", "enum": ["Exchange Order", "Monthly Cash"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "voucherNo", "date", "monthKey", "paidToEn", "descriptionEn", "paymentMethod", "amount", "source", "createdAt", "updatedAt"]
+    },
+    "DriverPenalty": {
+      "title": "DriverPenalty",
+      "description": "Individual driver penalty record (extra diesel, damage, late, misconduct).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "driverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "driverName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "time": { "type": "string", "maxLength": 16 },
+        "penaltyType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "remarks": { "type": "string", "maxLength": 500 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Outstanding", "Deducted", "Waived"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "driverId", "driverName", "date", "penaltyType", "amount", "status", "createdAt", "updatedAt"]
+    },
+    "CarPenalty": {
+      "title": "CarPenalty",
+      "description": "Vehicle traffic violation record from batch report.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "batchDate": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "serialNo": { "type": "number" },
+        "mark": { "type": "string", "maxLength": 64 },
+        "plateNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 24 },
+        "time": { "type": "string", "maxLength": 16 },
+        "city": { "type": "string", "maxLength": 80 },
+        "violationNo": { "type": "string", "maxLength": 48 },
+        "remarks": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["Unpaid", "Paid", "Disputed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "batchDate", "plateNo", "amount", "status", "createdAt", "updatedAt"]
+    },
+    "FleetIssue": {
+      "title": "FleetIssue",
+      "description": "Vehicle offline, breakdown, or tyre issue record (e.g., DAYIM client log).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "date": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "company": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "carType": { "type": "string", "maxLength": 64 },
+        "plateNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "issue": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "penaltyAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Open", "Resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "date", "company", "plateNo", "issue", "penaltyAmount", "status", "createdAt", "updatedAt"]
+    },
+    "CustomerCar": {
+      "title": "CustomerCar",
+      "description": "Customer vehicle custody and delivery status record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "serialNo": { "type": "number" },
+        "listDate": { "type": "string", "maxLength": 24 },
+        "vehicleType": { "type": "string", "maxLength": 48 },
+        "make": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "plateNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "origin": { "type": "string", "maxLength": 64 },
+        "destination": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["Present Here", "Delivered"] },
+        "dateReceived": { "type": "string", "maxLength": 24 },
+        "dateDelivered": { "type": "string", "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "make", "plateNo", "status", "createdAt", "updatedAt"]
+    },
+    "Quotation": {
+      "title": "Quotation",
+      "description": "Customer transportation quotation with line items.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "quoteDate": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "refNo": { "type": "string", "maxLength": 48 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "addressedTo": { "type": "string", "maxLength": 120 },
+        "branch": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "unitRate": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "quoteDate", "customerName", "branch", "unitRate", "createdAt", "updatedAt"]
+    },
+    "QuotationItem": {
+      "title": "QuotationItem",
+      "description": "Individual vehicle row in a customer quotation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "serialNo": { "type": "number" },
+        "vehicleType": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "make": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "plateNo": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "origin": { "type": "string", "maxLength": 64 },
+        "destination": { "type": "string", "maxLength": 64 },
+        "rate": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "serialNo", "vehicleType", "make", "plateNo", "rate", "createdAt", "updatedAt"]
+    },
+    "CompanySettings": {
+      "title": "CompanySettings",
+      "description": "Company branding, logo, staff ID, appearance colors, font size, table spacing, and print paper size preferences.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "companyNameEn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "companyNameAr": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "headOffice": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "crNo": { "type": "string", "maxLength": 48 },
+        "vatNo": { "type": "string", "maxLength": 48 },
+        "address": { "type": "string", "maxLength": 240 },
+        "phone": { "type": "string", "maxLength": 48 },
+        "email": { "type": "string", "maxLength": 160 },
+        "bankName": { "type": "string", "maxLength": 120 },
+        "iban": { "type": "string", "maxLength": 64 },
+        "logoUrl": { "type": "string", "maxLength": 380000 },
+        "userIdCode": { "type": "string", "maxLength": 64 },
+        "themeAccent": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "pageBgColor": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "sidebarColor": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9a-fA-F]{6}$" },
+        "fontSize": { "type": "string", "enum": ["sm", "md", "lg", "xl"] },
+        "fontFamily": { "type": "string", "enum": ["default", "arabic", "system", "serif"] },
+        "tableDensity": { "type": "string", "enum": ["comfortable", "compact"] },
+        "paperSize": { "type": "string", "enum": ["A4", "Letter"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "companyNameEn", "companyNameAr", "headOffice", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Company workspace root owned by an authenticated Al Esnad manager."
+    },
+    "/workspaces/{workspaceId}/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/Driver" },
+      "description": "Active and former fleet drivers."
+    },
+    "/workspaces/{workspaceId}/trips/{tripId}": {
+      "schema": { "$ref": "#/entities/Trip" },
+      "description": "Dispatch trip log records linked to drivers."
+    },
+    "/workspaces/{workspaceId}/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/Employee" },
+      "description": "Office employees and salary configuration."
+    },
+    "/workspaces/{workspaceId}/attendance/{monthId}": {
+      "schema": { "$ref": "#/entities/AttendanceSheet" },
+      "description": "Monthly office attendance records keyed by YYYY-MM."
+    },
+    "/workspaces/{workspaceId}/vouchers/{voucherId}": {
+      "schema": { "$ref": "#/entities/Voucher" },
+      "description": "Exchange orders and monthly cash payments."
+    },
+    "/workspaces/{workspaceId}/driverPenalties/{penaltyId}": {
+      "schema": { "$ref": "#/entities/DriverPenalty" },
+      "description": "Individual driver penalties linked to drivers."
+    },
+    "/workspaces/{workspaceId}/carPenalties/{violationId}": {
+      "schema": { "$ref": "#/entities/CarPenalty" },
+      "description": "Vehicle traffic violation records."
+    },
+    "/workspaces/{workspaceId}/fleetIssues/{issueId}": {
+      "schema": { "$ref": "#/entities/FleetIssue" },
+      "description": "Offline and maintenance issues per client company."
+    },
+    "/workspaces/{workspaceId}/customerCars/{carId}": {
+      "schema": { "$ref": "#/entities/CustomerCar" },
+      "description": "Customer vehicles in custody and delivery tracking."
+    },
+    "/workspaces/{workspaceId}/quotations/{quotationId}": {
+      "schema": { "$ref": "#/entities/Quotation" },
+      "description": "Customer transportation quotations."
+    },
+    "/workspaces/{workspaceId}/quotations/{quotationId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/QuotationItem" },
+      "description": "Line items (vehicles) belonging to a quotation."
+    },
+    "/workspaces/{workspaceId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CompanySettings" },
+      "description": "Company settings, logo, appearance colors, font size, and print paper preferences."
+    }
+  }
+}

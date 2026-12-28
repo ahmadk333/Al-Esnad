@@ -1,0 +1,553 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // === Global Primitives ===
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'ahmadkhan.official333@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptHexColor(data, key) {
+      return !(key in data) || (data[key] is string && data[key].size() == 7 && data[key].matches('^#[0-9a-fA-F]{6}$'));
+    }
+
+    function isReqStr(data, key, minLen, maxLen) {
+      return key in data && data[key] is string && data[key].size() >= minLen && data[key].size() <= maxLen;
+    }
+
+    function isAmount(val, maxVal) {
+      return (val is int || val is float) && val >= 0 && val <= maxVal;
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isVerified() && (
+        isAdmin() ||
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.ownerId == request.auth.uid
+      );
+    }
+
+    function isCreateOwned() {
+      return incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+    }
+
+    function isImmutablePreserved() {
+      return incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+    }
+
+    // === Entity Validation Blueprints ===
+    function isValidWorkspace(data) {
+      return data.keys().hasAll(['ownerId', 'companyNameEn', 'companyNameAr', 'headOffice', 'seededFromPdf', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'companyNameEn', 'companyNameAr', 'headOffice', 'seededFromPdf', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'companyNameEn', 1, 160) &&
+        isReqStr(data, 'companyNameAr', 1, 160) &&
+        isReqStr(data, 'headOffice', 1, 120) &&
+        data.seededFromPdf is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriver(data) {
+      return data.keys().hasAll(['ownerId', 'nameEn', 'branch', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isOptStr(data, 'driverNo', 24) &&
+        isReqStr(data, 'nameEn', 1, 120) &&
+        isOptStr(data, 'nameAr', 120) &&
+        isOptStr(data, 'iqamaNo', 32) &&
+        isOptStr(data, 'mobile', 32) &&
+        isOptStr(data, 'carType', 64) &&
+        isOptStr(data, 'plateNo', 48) &&
+        isOptStr(data, 'plateAr', 48) &&
+        isReqStr(data, 'branch', 1, 48) &&
+        isOptStr(data, 'joiningDate', 24) &&
+        isOptStr(data, 'leftDate', 24) &&
+        (data.status == 'Current' || data.status == 'Left') &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrip(data) {
+      return data.keys().hasAll(['ownerId', 'driverId', 'driverName', 'origin', 'destination', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'tripNo', 'driverId', 'driverName', 'departureDate', 'deliveryDate', 'origin', 'destination', 'cargo', 'status', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isOptStr(data, 'tripNo', 24) &&
+        isValidId(data.driverId) &&
+        isReqStr(data, 'driverName', 1, 120) &&
+        isOptStr(data, 'departureDate', 24) &&
+        isOptStr(data, 'deliveryDate', 24) &&
+        isReqStr(data, 'origin', 1, 64) &&
+        isReqStr(data, 'destination', 1, 64) &&
+        isOptStr(data, 'cargo', 120) &&
+        (data.status == 'Scheduled' || data.status == 'In Transit' || data.status == 'Completed' || data.status == 'Cancelled') &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll(['ownerId', 'nameEn', 'designationEn', 'branch', 'basicSalary', 'allowances', 'deductions', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'serialNo', 'nameEn', 'nameAr', 'designationEn', 'designationAr', 'iqamaNo', 'mobile', 'dateOfBirth', 'joiningDate', 'branch', 'basicSalary', 'allowances', 'deductions', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        (!('serialNo' in data) || (data.serialNo is int && data.serialNo >= 0 && data.serialNo <= 10000)) &&
+        isReqStr(data, 'nameEn', 1, 140) &&
+        isOptStr(data, 'nameAr', 140) &&
+        isReqStr(data, 'designationEn', 1, 80) &&
+        isOptStr(data, 'designationAr', 80) &&
+        isOptStr(data, 'iqamaNo', 32) &&
+        isOptStr(data, 'mobile', 32) &&
+        isOptStr(data, 'dateOfBirth', 24) &&
+        isOptStr(data, 'joiningDate', 24) &&
+        isReqStr(data, 'branch', 1, 48) &&
+        isAmount(data.basicSalary, 500000) &&
+        isAmount(data.allowances, 500000) &&
+        isAmount(data.deductions, 500000) &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['ownerId', 'monthKey', 'records', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'monthKey', 'records', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'monthKey', 7, 7) &&
+        data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        data.records is map &&
+        data.records.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVoucher(data) {
+      return data.keys().hasAll(['ownerId', 'voucherNo', 'date', 'monthKey', 'paidToEn', 'descriptionEn', 'paymentMethod', 'amount', 'source', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'voucherNo', 'date', 'monthKey', 'paidToEn', 'paidToAr', 'descriptionEn', 'descriptionAr', 'invoiceNo', 'paymentMethod', 'amount', 'preparedBy', 'source', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'voucherNo', 1, 32) &&
+        isReqStr(data, 'date', 1, 24) &&
+        isReqStr(data, 'monthKey', 7, 7) &&
+        data.monthKey.matches('^[0-9]{4}-[0-9]{2}$') &&
+        isReqStr(data, 'paidToEn', 1, 140) &&
+        isOptStr(data, 'paidToAr', 140) &&
+        isReqStr(data, 'descriptionEn', 1, 240) &&
+        isOptStr(data, 'descriptionAr', 240) &&
+        isOptStr(data, 'invoiceNo', 48) &&
+        (data.paymentMethod == 'Cash' || data.paymentMethod == 'Bank Transfer' || data.paymentMethod == 'Cheque') &&
+        isAmount(data.amount, 10000000) &&
+        isOptStr(data, 'preparedBy', 120) &&
+        (data.source == 'Exchange Order' || data.source == 'Monthly Cash') &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverPenalty(data) {
+      return data.keys().hasAll(['ownerId', 'driverId', 'driverName', 'date', 'penaltyType', 'amount', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'driverId', 'driverName', 'date', 'time', 'penaltyType', 'remarks', 'amount', 'status', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isValidId(data.driverId) &&
+        isReqStr(data, 'driverName', 1, 120) &&
+        isReqStr(data, 'date', 1, 24) &&
+        isOptStr(data, 'time', 16) &&
+        isReqStr(data, 'penaltyType', 1, 80) &&
+        isOptStr(data, 'remarks', 500) &&
+        isAmount(data.amount, 1000000) &&
+        (data.status == 'Outstanding' || data.status == 'Deducted' || data.status == 'Waived') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCarPenalty(data) {
+      return data.keys().hasAll(['ownerId', 'batchDate', 'plateNo', 'amount', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'batchDate', 'serialNo', 'mark', 'plateNo', 'amount', 'date', 'time', 'city', 'violationNo', 'remarks', 'status', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'batchDate', 1, 24) &&
+        (!('serialNo' in data) || (data.serialNo is int && data.serialNo >= 0 && data.serialNo <= 100000)) &&
+        isOptStr(data, 'mark', 64) &&
+        isReqStr(data, 'plateNo', 1, 48) &&
+        isAmount(data.amount, 1000000) &&
+        isOptStr(data, 'date', 24) &&
+        isOptStr(data, 'time', 16) &&
+        isOptStr(data, 'city', 80) &&
+        isOptStr(data, 'violationNo', 48) &&
+        isOptStr(data, 'remarks', 300) &&
+        (data.status == 'Unpaid' || data.status == 'Paid' || data.status == 'Disputed') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidFleetIssue(data) {
+      return data.keys().hasAll(['ownerId', 'date', 'company', 'plateNo', 'issue', 'penaltyAmount', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'date', 'company', 'carType', 'plateNo', 'issue', 'penaltyAmount', 'status', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'date', 1, 24) &&
+        isReqStr(data, 'company', 1, 80) &&
+        isOptStr(data, 'carType', 64) &&
+        isReqStr(data, 'plateNo', 1, 48) &&
+        isReqStr(data, 'issue', 1, 240) &&
+        isAmount(data.penaltyAmount, 1000000) &&
+        (data.status == 'Open' || data.status == 'Resolved') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCustomerCar(data) {
+      return data.keys().hasAll(['ownerId', 'make', 'plateNo', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'serialNo', 'listDate', 'vehicleType', 'make', 'plateNo', 'origin', 'destination', 'status', 'dateReceived', 'dateDelivered', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        (!('serialNo' in data) || (data.serialNo is int && data.serialNo >= 0 && data.serialNo <= 100000)) &&
+        isOptStr(data, 'listDate', 24) &&
+        isOptStr(data, 'vehicleType', 48) &&
+        isReqStr(data, 'make', 1, 80) &&
+        isReqStr(data, 'plateNo', 1, 48) &&
+        isOptStr(data, 'origin', 64) &&
+        isOptStr(data, 'destination', 64) &&
+        (data.status == 'Present Here' || data.status == 'Delivered') &&
+        isOptStr(data, 'dateReceived', 24) &&
+        isOptStr(data, 'dateDelivered', 24) &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuotation(data) {
+      return data.keys().hasAll(['ownerId', 'quoteDate', 'customerName', 'branch', 'unitRate', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'quoteDate', 'refNo', 'customerName', 'addressedTo', 'branch', 'unitRate', 'notes', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'quoteDate', 1, 24) &&
+        isOptStr(data, 'refNo', 48) &&
+        isReqStr(data, 'customerName', 1, 120) &&
+        isOptStr(data, 'addressedTo', 120) &&
+        isReqStr(data, 'branch', 1, 48) &&
+        isAmount(data.unitRate, 1000000) &&
+        isOptStr(data, 'notes', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidQuotationItem(data) {
+      return data.keys().hasAll(['ownerId', 'serialNo', 'vehicleType', 'make', 'plateNo', 'rate', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'serialNo', 'vehicleType', 'make', 'plateNo', 'origin', 'destination', 'rate', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        data.serialNo is int && data.serialNo >= 1 && data.serialNo <= 10000 &&
+        isReqStr(data, 'vehicleType', 1, 48) &&
+        isReqStr(data, 'make', 1, 80) &&
+        isReqStr(data, 'plateNo', 1, 48) &&
+        isOptStr(data, 'origin', 64) &&
+        isOptStr(data, 'destination', 64) &&
+        isAmount(data.rate, 1000000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll(['ownerId', 'invoiceNo', 'issueDate', 'customerName', 'branch', 'vatEnabled', 'vatRate', 'discount', 'status', 'items', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'invoiceNo', 'issueDate', 'dueDate', 'customerName', 'customerVatNo', 'customerAddress', 'poRef', 'branch', 'vatEnabled', 'vatRate', 'discount', 'status', 'paymentMethod', 'notes', 'items', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'invoiceNo', 1, 48) &&
+        isReqStr(data, 'issueDate', 1, 24) &&
+        isOptStr(data, 'dueDate', 24) &&
+        isReqStr(data, 'customerName', 1, 160) &&
+        isOptStr(data, 'customerVatNo', 32) &&
+        isOptStr(data, 'customerAddress', 240) &&
+        isOptStr(data, 'poRef', 64) &&
+        isReqStr(data, 'branch', 1, 48) &&
+        data.vatEnabled is bool &&
+        isAmount(data.vatRate, 100) &&
+        isAmount(data.discount, 10000000) &&
+        (data.status == 'Draft' || data.status == 'Sent' || data.status == 'Paid' || data.status == 'Overdue') &&
+        (!('paymentMethod' in data) || (data.paymentMethod == 'Cash' || data.paymentMethod == 'Bank Transfer' || data.paymentMethod == 'Cheque')) &&
+        isOptStr(data, 'notes', 1000) &&
+        data.items is list && data.items.size() <= 100 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['ownerId', 'companyNameEn', 'companyNameAr', 'headOffice', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'companyNameEn', 'companyNameAr', 'headOffice', 'crNo', 'vatNo', 'address', 'phone', 'email', 'bankName', 'iban', 'logoUrl', 'userIdCode', 'themeAccent', 'pageBgColor', 'sidebarColor', 'fontSize', 'fontFamily', 'tableDensity', 'paperSize', 'createdAt', 'updatedAt']) &&
+        isReqStr(data, 'ownerId', 1, 128) &&
+        isReqStr(data, 'companyNameEn', 1, 160) &&
+        isReqStr(data, 'companyNameAr', 1, 160) &&
+        isReqStr(data, 'headOffice', 1, 120) &&
+        isOptStr(data, 'crNo', 48) &&
+        isOptStr(data, 'vatNo', 48) &&
+        isOptStr(data, 'address', 240) &&
+        isOptStr(data, 'phone', 48) &&
+        isOptStr(data, 'email', 160) &&
+        isOptStr(data, 'bankName', 120) &&
+        isOptStr(data, 'iban', 64) &&
+        isOptStr(data, 'logoUrl', 380000) &&
+        isOptStr(data, 'userIdCode', 64) &&
+        isOptHexColor(data, 'themeAccent') &&
+        isOptHexColor(data, 'pageBgColor') &&
+        isOptHexColor(data, 'sidebarColor') &&
+        (!('fontSize' in data) || (data.fontSize == 'sm' || data.fontSize == 'md' || data.fontSize == 'lg' || data.fontSize == 'xl')) &&
+        (!('fontFamily' in data) || (data.fontFamily == 'default' || data.fontFamily == 'arabic' || data.fontFamily == 'system' || data.fontFamily == 'serif')) &&
+        (!('tableDensity' in data) || (data.tableDensity == 'comfortable' || data.tableDensity == 'compact')) &&
+        (!('paperSize' in data) || (data.paperSize == 'A4' || data.paperSize == 'Letter')) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // === Admins collection (read-only self lookup) ===
+    match /admins/{adminId} {
+      allow get: if isVerified() && isValidId(adminId) && adminId == request.auth.uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // === Workspaces ===
+    match /workspaces/{workspaceId} {
+      allow get: if isVerified() && isValidId(workspaceId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(workspaceId) && isValidWorkspace(incoming()) && isCreateOwned();
+      allow update: if isVerified() && isValidId(workspaceId) && isValidWorkspace(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid &&
+          isImmutablePreserved() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['companyNameEn', 'companyNameAr', 'headOffice', 'seededFromPdf', 'updatedAt'])
+        )
+      );
+      allow delete: if false;
+
+      // Drivers
+      match /drivers/{driverId} {
+        allow get: if isVerified() && isValidId(driverId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(driverId) && isValidDriver(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(driverId) && isValidDriver(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'notes', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(driverId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Trips
+      match /trips/{tripId} {
+        allow get: if isVerified() && isValidId(tripId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(tripId) && isValidTrip(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId) && (
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/drivers/$(incoming().driverId)) ||
+          existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/drivers/$(incoming().driverId))
+        );
+        allow update: if isVerified() && isValidId(tripId) && isValidTrip(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            existing().status != 'Completed' &&
+            existing().status != 'Cancelled' &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['tripNo', 'driverId', 'driverName', 'departureDate', 'deliveryDate', 'origin', 'destination', 'cargo', 'status', 'notes', 'updatedAt']) &&
+            exists(/databases/$(database)/documents/workspaces/$(workspaceId)/drivers/$(incoming().driverId))
+          )
+        );
+        allow delete: if isVerified() && isValidId(tripId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Employees
+      match /employees/{employeeId} {
+        allow get: if isVerified() && isValidId(employeeId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(employeeId) && isValidEmployee(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(employeeId) && isValidEmployee(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['serialNo', 'nameEn', 'nameAr', 'designationEn', 'designationAr', 'iqamaNo', 'mobile', 'dateOfBirth', 'joiningDate', 'branch', 'basicSalary', 'allowances', 'deductions', 'notes', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(employeeId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Office Attendance
+      match /attendance/{monthId} {
+        allow get: if isVerified() && isValidId(monthId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(monthId) && isValidAttendance(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(monthId) && isValidAttendance(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['records', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(monthId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Vouchers & Cash Ledger
+      match /vouchers/{voucherId} {
+        allow get: if isVerified() && isValidId(voucherId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(voucherId) && isValidVoucher(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(voucherId) && isValidVoucher(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['voucherNo', 'date', 'monthKey', 'paidToEn', 'paidToAr', 'descriptionEn', 'descriptionAr', 'invoiceNo', 'paymentMethod', 'amount', 'preparedBy', 'source', 'notes', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(voucherId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Driver Penalties
+      match /driverPenalties/{penaltyId} {
+        allow get: if isVerified() && isValidId(penaltyId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(penaltyId) && isValidDriverPenalty(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId) && (
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/drivers/$(incoming().driverId)) ||
+          existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/drivers/$(incoming().driverId))
+        );
+        allow update: if isVerified() && isValidId(penaltyId) && isValidDriverPenalty(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['date', 'time', 'penaltyType', 'remarks', 'amount', 'status', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(penaltyId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Car Traffic Violations
+      match /carPenalties/{violationId} {
+        allow get: if isVerified() && isValidId(violationId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(violationId) && isValidCarPenalty(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(violationId) && isValidCarPenalty(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['batchDate', 'serialNo', 'mark', 'plateNo', 'amount', 'date', 'time', 'city', 'violationNo', 'remarks', 'status', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(violationId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Fleet Issues (Offline / Maintenance)
+      match /fleetIssues/{issueId} {
+        allow get: if isVerified() && isValidId(issueId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(issueId) && isValidFleetIssue(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(issueId) && isValidFleetIssue(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['date', 'company', 'carType', 'plateNo', 'issue', 'penaltyAmount', 'status', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(issueId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Customer Cars Status
+      match /customerCars/{carId} {
+        allow get: if isVerified() && isValidId(carId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(carId) && isValidCustomerCar(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(carId) && isValidCustomerCar(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['serialNo', 'listDate', 'vehicleType', 'make', 'plateNo', 'origin', 'destination', 'status', 'dateReceived', 'dateDelivered', 'notes', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(carId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Quotations
+      match /quotations/{quotationId} {
+        allow get: if isVerified() && isValidId(quotationId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(quotationId) && isValidQuotation(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(quotationId) && isValidQuotation(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['quoteDate', 'refNo', 'customerName', 'addressedTo', 'branch', 'unitRate', 'notes', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(quotationId) && (isAdmin() || existing().ownerId == request.auth.uid);
+
+        // Quotation Items
+        match /items/{itemId} {
+          allow get: if isVerified() && isValidId(itemId) && isWorkspaceMember(workspaceId);
+          allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+          allow create: if isVerified() && isValidId(itemId) && isValidQuotationItem(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId) && (
+            exists(/databases/$(database)/documents/workspaces/$(workspaceId)/quotations/$(quotationId)) ||
+            existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/quotations/$(quotationId))
+          );
+          allow update: if isVerified() && isValidId(itemId) && isValidQuotationItem(incoming()) && (
+            isAdmin() || (
+              existing().ownerId == request.auth.uid &&
+              isImmutablePreserved() &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['serialNo', 'vehicleType', 'make', 'plateNo', 'origin', 'destination', 'rate', 'updatedAt'])
+            )
+          );
+          allow delete: if isVerified() && isValidId(itemId) && (isAdmin() || existing().ownerId == request.auth.uid);
+        }
+      }
+
+      // Invoices
+      match /invoices/{invoiceId} {
+        allow get: if isVerified() && isValidId(invoiceId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(invoiceId) && isValidInvoice(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(invoiceId) && isValidInvoice(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['invoiceNo', 'issueDate', 'dueDate', 'customerName', 'customerVatNo', 'customerAddress', 'poRef', 'branch', 'vatEnabled', 'vatRate', 'discount', 'status', 'paymentMethod', 'notes', 'items', 'updatedAt'])
+          )
+        );
+        allow delete: if isVerified() && isValidId(invoiceId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      }
+
+      // Company Settings & Branding
+      match /settings/{settingId} {
+        allow get: if isVerified() && isValidId(settingId) && isWorkspaceMember(workspaceId);
+        allow list: if isVerified() && (isAdmin() || existing().ownerId == request.auth.uid);
+        allow create: if isVerified() && isValidId(settingId) && isValidSettings(incoming()) && isCreateOwned() && isWorkspaceMember(workspaceId);
+        allow update: if isVerified() && isValidId(settingId) && isValidSettings(incoming()) && (
+          isAdmin() || (
+            existing().ownerId == request.auth.uid &&
+            isImmutablePreserved() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['companyNameEn', 'companyNameAr', 'headOffice', 'crNo', 'vatNo', 'address', 'phone', 'email', 'bankName', 'iban', 'logoUrl', 'userIdCode', 'themeAccent', 'pageBgColor', 'sidebarColor', 'fontSize', 'fontFamily', 'tableDensity', 'paperSize', 'updatedAt'])
+          )
+        );
+        allow delete: if false;
+      }
+    }
+  }
+}

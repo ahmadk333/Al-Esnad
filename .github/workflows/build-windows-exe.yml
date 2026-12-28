@@ -1,0 +1,84 @@
+name: Build & Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number to release (example: 1.0.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure version and GitHub update feed
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          OWNER="${GITHUB_REPOSITORY%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
+          echo "REPO=$REPO" >> "$GITHUB_ENV"
+
+          node -e "
+            const fs = require('fs');
+            fs.writeFileSync('electron/update-config.json', JSON.stringify({
+              provider: 'github',
+              owner: process.env.OWNER,
+              repo: process.env.REPO,
+            }, null, 2) + '\n');
+          "
+
+          RAW_VER=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            RAW_VER="${INPUT_VERSION#v}"
+          fi
+
+          if [[ -n "$RAW_VER" ]]; then
+            node -e "
+              const fs = require('fs');
+              const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+              pkg.version = process.argv[1];
+              fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+            " "$RAW_VER"
+          fi
+
+      - name: Install dependencies
+        shell: bash
+        run: npm install || npm install --legacy-peer-deps
+
+      - name: Build web app
+        shell: bash
+        run: npm run build
+
+      - name: Install Electron and Electron Builder
+        shell: bash
+        run: npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Build & publish Windows installer to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          npx electron-builder --config electron/electron-builder.json --win --publish always \
+            -c.publish.provider=github \
+            -c.publish.owner="$OWNER" \
+            -c.publish.repo="$REPO"
