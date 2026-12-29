@@ -34,15 +34,33 @@ export interface WorkspaceSnapshotData {
   customerCars: CustomerCar[];
 }
 
-export type PreviewAction = 'new' | 'update' | 'skip';
+export type ImportUpdateMode = 'update-and-fill' | 'fill-missing' | 'new-only';
+
+export type PreviewAction = 'new' | 'update' | 'unchanged' | 'skip';
+
+export interface FieldChange {
+  field: string;
+  from: string;
+  to: string;
+}
 
 export interface ImportPreviewRow<T = unknown> {
   rowNum: number;
+  sheetName?: string;
+  target: ExcelImportTarget;
   action: PreviewAction;
   label: string;
   summary: string;
+  changes?: FieldChange[];
   reason?: string;
   record?: T;
+}
+
+export interface ImportCounts {
+  newCount: number;
+  updateCount: number;
+  unchangedCount: number;
+  skipCount: number;
 }
 
 export interface ParsedWorkbook {
@@ -53,8 +71,28 @@ export interface ParsedWorkbook {
 export interface ImportPlan {
   target: ExcelImportTarget;
   rows: ImportPreviewRow[];
-  counts: { newCount: number; updateCount: number; skipCount: number };
+  counts: ImportCounts;
   nextData: Partial<WorkspaceSnapshotData>;
+}
+
+export interface SheetSyncResult {
+  sheetName: string;
+  target: ExcelImportTarget | 'ignore';
+  rows: ImportPreviewRow[];
+  counts: ImportCounts;
+}
+
+export interface WorkbookSyncPlan {
+  sheets: SheetSyncResult[];
+  rows: ImportPreviewRow[];
+  counts: ImportCounts;
+  nextData: Partial<WorkspaceSnapshotData>;
+  changedTargets: ExcelImportTarget[];
+}
+
+export interface ImportOptions {
+  updateMode: ImportUpdateMode;
+  attendanceMonthKey: string;
 }
 
 export async function readExcelFile(file: File): Promise<ParsedWorkbook> {
@@ -69,7 +107,7 @@ export async function readExcelFile(file: File): Promise<ParsedWorkbook> {
 function normKey(key: string): string {
   return key
     .toLowerCase()
-    .replace(/[\u064B-\u065F\u0670]/g, '') // strip Arabic diacritics
+    .replace(/[\u064B-\u065F\u0670]/g, '')
     .replace(/[^a-z0-9\u0600-\u06FF]+/g, '')
     .trim();
 }
@@ -83,18 +121,21 @@ function normCompare(val: string | undefined): string {
   return (val ?? '').toLowerCase().replace(/\s+/g, '').trim();
 }
 
-function parseNum(val: unknown, fallback = 0): number {
-  if (typeof val === 'number' && Number.isFinite(val)) return val;
+function isEmptyCell(val: unknown): boolean {
+  return val === null || val === undefined || String(val).trim() === '';
+}
+
+function parseNumStrict(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val >= 0 ? val : null;
   const cleaned = normStr(val).replace(/sar|ر\.?س|,|\s/gi, '');
-  if (!cleaned) return fallback;
+  if (!cleaned) return null;
   const n = Number(cleaned);
-  return Number.isFinite(n) && n >= 0 ? n : fallback;
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 function parseDateIso(val: unknown): string {
   if (val === null || val === undefined || val === '') return '';
   if (typeof val === 'number' && val > 20000 && val < 80000) {
-    // Excel serial date
     const parsed = XLSX.SSF.parse_date_code(val);
     if (parsed && parsed.y && parsed.m && parsed.d) {
       return `${String(parsed.y).padStart(4, '0')}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
@@ -103,13 +144,11 @@ function parseDateIso(val: unknown): string {
   const s = normStr(val);
   if (!s) return '';
   if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
-  // DD/MM/YYYY or DD-MM-YYYY
   const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
   if (dmy) {
     const [, d, m, y] = dmy;
     return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
   }
-  // YYYY/MM/DD
   const ymd = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
   if (ymd) {
     const [, y, m, d] = ymd;
@@ -121,80 +160,119 @@ function parseDateIso(val: unknown): string {
 function buildRowMap(raw: Record<string, unknown>): Map<string, unknown> {
   const m = new Map<string, unknown>();
   for (const [k, v] of Object.entries(raw)) {
-    m.set(normKey(k), v);
+    const nk = normKey(k);
+    if (!nk) continue;
+    if (!m.has(nk) || isEmptyCell(m.get(nk))) {
+      m.set(nk, v);
+    }
   }
   return m;
 }
 
-function pick(rowMap: Map<string, unknown>, aliases: string[]): unknown {
+function pickRaw(rowMap: Map<string, unknown>, aliases: string[]): { found: boolean; value: unknown } {
   for (const alias of aliases) {
     const key = normKey(alias);
     if (rowMap.has(key)) {
       const val = rowMap.get(key);
-      if (val !== null && val !== undefined && String(val).trim() !== '') return val;
+      if (!isEmptyCell(val)) {
+        return { found: true, value: val };
+      }
     }
   }
-  return '';
+  return { found: false, value: '' };
 }
 
-function parseDriverStatus(val: unknown): DriverStatus {
+function pickStr(rowMap: Map<string, unknown>, aliases: string[]): string {
+  const res = pickRaw(rowMap, aliases);
+  return res.found ? normStr(res.value) : '';
+}
+
+function pickDate(rowMap: Map<string, unknown>, aliases: string[]): string {
+  const res = pickRaw(rowMap, aliases);
+  return res.found ? parseDateIso(res.value) : '';
+}
+
+function pickNum(rowMap: Map<string, unknown>, aliases: string[]): number | null {
+  const res = pickRaw(rowMap, aliases);
+  return res.found ? parseNumStrict(res.value) : null;
+}
+
+function parseDriverStatus(val: unknown): DriverStatus | null {
   const s = normStr(val).toLowerCase();
+  if (!s) return null;
   if (s.includes('fired') || s.includes('terminat') || s.includes('dismiss') || s.includes('مفصول') || s.includes('فصل')) {
     return 'Fired';
   }
   if (s.includes('left') || s.includes('resign') || s.includes('exit') || s.includes('مغادر') || s.includes('غادر')) {
     return 'Left';
   }
-  return 'Current';
+  if (s.includes('current') || s.includes('active') || s.includes('working') || s.includes('حالي') || s.includes('نشط')) {
+    return 'Current';
+  }
+  return null;
 }
 
-function parseTripStatus(val: unknown): TripStatus {
+function parseTripStatus(val: unknown): TripStatus | null {
   const s = normStr(val).toLowerCase();
+  if (!s) return null;
   if (s.includes('cancel') || s.includes('ملغ')) return 'Cancelled';
-  if (s.includes('transit') || s.includes('active') || s.includes('قيد')) return 'In Transit';
+  if (s.includes('transit') || s.includes('active') || s.includes('قيد') || s.includes('جاري')) return 'In Transit';
   if (s.includes('sched') || s.includes('مجدول')) return 'Scheduled';
-  return 'Completed';
+  if (s.includes('complet') || s.includes('deliver') || s.includes('done') || s.includes('مكتمل') || s.includes('تم')) return 'Completed';
+  return null;
 }
 
-function parsePaymentMethod(val: unknown): PaymentMethod {
+function parsePaymentMethod(val: unknown): PaymentMethod | null {
   const s = normStr(val).toLowerCase();
+  if (!s) return null;
   if (s.includes('bank') || s.includes('transfer') || s.includes('تحويل') || s.includes('بنك')) return 'Bank Transfer';
   if (s.includes('cheque') || s.includes('check') || s.includes('شيك')) return 'Cheque';
-  return 'Cash';
+  if (s.includes('cash') || s.includes('نقد') || s.includes('كاش')) return 'Cash';
+  return null;
 }
 
-function parseVoucherSource(val: unknown): VoucherSource {
+function parseVoucherSource(val: unknown): VoucherSource | null {
   const s = normStr(val).toLowerCase();
+  if (!s) return null;
   if (s.includes('monthly') || s.includes('كشف') || s.includes('شهري')) return 'Monthly Cash';
-  return 'Exchange Order';
+  if (s.includes('exchange') || s.includes('order') || s.includes('أمر') || s.includes('سند')) return 'Exchange Order';
+  return null;
 }
 
-function parseDriverPenaltyStatus(val: unknown): DriverPenaltyStatus {
+function parseDriverPenaltyStatus(val: unknown): DriverPenaltyStatus | null {
   const s = normStr(val).toLowerCase();
-  if (s.includes('deduct') || s.includes('مخصوم') || s.includes('paid')) return 'Deducted';
+  if (!s) return null;
+  if (s.includes('deduct') || s.includes('مخصوم') || s.includes('paid') || s.includes('مدفوع')) return 'Deducted';
   if (s.includes('waiv') || s.includes('معف')) return 'Waived';
-  return 'Outstanding';
+  if (s.includes('outstand') || s.includes('unpaid') || s.includes('pending') || s.includes('غير مدفوع') || s.includes('مستحق')) return 'Outstanding';
+  return null;
 }
 
-function parseCarPenaltyStatus(val: unknown): CarPenaltyStatus {
+function parseCarPenaltyStatus(val: unknown): CarPenaltyStatus | null {
   const s = normStr(val).toLowerCase();
+  if (!s) return null;
   if (s.includes('paid') || s.includes('مدفوع')) return 'Paid';
   if (s.includes('disput') || s.includes('معترض')) return 'Disputed';
-  return 'Unpaid';
+  if (s.includes('unpaid') || s.includes('pending') || s.includes('غير مدفوع') || s.includes('مستحق')) return 'Unpaid';
+  return null;
 }
 
-function parseFleetIssueStatus(val: unknown): FleetIssueStatus {
+function parseFleetIssueStatus(val: unknown): FleetIssueStatus | null {
   const s = normStr(val).toLowerCase();
-  if (s.includes('resolv') || s.includes('closed') || s.includes('done') || s.includes('حل') || s.includes('مغلق')) {
+  if (!s) return null;
+  if (s.includes('resolv') || s.includes('closed') || s.includes('done') || s.includes('fixed') || s.includes('حل') || s.includes('مغلق')) {
     return 'Resolved';
   }
-  return 'Open';
+  if (s.includes('open') || s.includes('pending') || s.includes('مفتوح')) return 'Open';
+  return null;
 }
 
-function parseCustomerCarStatus(val: unknown): CustomerCarStatus {
+function parseCustomerCarStatus(val: unknown): CustomerCarStatus | null {
   const s = normStr(val).toLowerCase();
-  if (s.includes('deliver') || s.includes('تسليم')) return 'Delivered';
-  return 'Present Here';
+  if (!s) return null;
+  if (s.includes('deliver') || s.includes('تم التسليم') || s.includes('تسليم')) return 'Delivered';
+  if (s.includes('present') || s.includes('here') || s.includes('موجود')) return 'Present Here';
+  return null;
 }
 
 function parseAttendanceCode(val: unknown): AttendanceCode {
@@ -204,209 +282,487 @@ function parseAttendanceCode(val: unknown): AttendanceCode {
   if (s === 'L' || s === 'LEAVE' || s === 'إ' || s === 'اجازة' || s === 'إجازة') return 'L';
   if (s === 'S' || s === 'SICK' || s === 'م' || s === 'مرضي') return 'S';
   if (s === 'H' || s === 'HOLIDAY' || s === 'ع' || s === 'عطلة') return 'H';
-  if (s === 'W' || s === 'WEEKEND' || s === 'WEEK OFF') return 'W';
+  if (s === 'W' || s === 'WEEKEND' || s === 'WEEK OFF' || s === 'OFF') return 'W';
   return '';
 }
 
-function getSheetRows(workbook: XLSX.WorkBook, sheetName: string): Record<string, unknown>[] {
-  const sheet = workbook.Sheets[sheetName];
-  if (!sheet) return [];
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+const KNOWN_HEADER_KEYS = new Set(
+  [
+    'Driver Name', 'Name', 'Name En', 'Driver', 'اسم السائق', 'الاسم', 'Arabic Name', 'Name Ar', 'الاسم بالعربية',
+    'Iqama No', 'Iqama', 'ID No', 'رقم الإقامة', 'الإقامة', 'Mobile', 'Phone', 'Mobile No', 'رقم الجوال', 'الجوال',
+    'Car Type', 'Vehicle Type', 'Vehicle', 'نوع المركبة', 'Plate No', 'Plate', 'رقم اللوحة', 'اللوحة',
+    'Branch', 'City', 'الفرع', 'المدينة', 'Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق',
+    'Left Date', 'Fired Date', 'Exit Date', 'تاريخ المغادرة', 'تاريخ الفصل', 'Status', 'الحالة',
+    'Trip No', 'Trip #', 'رقم الرحلة', 'Departure Date', 'Departure', 'Delivery Date', 'Delivery',
+    'Origin', 'From', 'من', 'Destination', 'To', 'إلى', 'الى', 'Cargo', 'Load', 'الحمولة',
+    'Employee Name', 'Employee', 'اسم الموظف', 'الموظف', 'Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي',
+    'Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي', 'Allowances', 'Allowance', 'البدلات', 'Deductions', 'Deduction', 'الخصومات',
+    'Voucher No', 'Voucher #', 'رقم السند', 'رقم الأمر', 'Paid To', 'Beneficiary', 'Payee', 'المستفيد',
+    'Description', 'Details', 'Reason', 'البيان', 'الوصف', 'Invoice No', 'Invoice', 'رقم الفاتورة',
+    'Payment Method', 'Method', 'طريقة الدفع', 'Amount', 'Total', 'SAR', 'المبلغ', 'Source', 'المصدر',
+    'Penalty Type', 'نوع المخالفة', 'Violation No', 'Violation #', 'Ticket No', 'رقم المخالفة', 'Fine', 'الغرامة',
+    'Mark', 'العلامة', 'Batch Date', 'Report Date', 'تاريخ الكشف', 'Time', 'الوقت',
+    'Issue', 'Problem', 'العطل', 'المشكلة', 'Company', 'Client', 'Customer', 'الشركة', 'العميل',
+    'Penalty Amount', 'Make', 'Model', 'Car', 'Brand', 'الماركة', 'List Date', 'تاريخ القائمة',
+    'Date Received', 'Received', 'تاريخ الاستلام', 'Date Delivered', 'Delivered', 'تاريخ التسليم',
+    'Date', 'التاريخ', 'Notes', 'Remarks', 'ملاحظات', 'No', '#', 'Serial',
+  ].map(normKey)
+);
+
+interface ExtractedSheetTable {
+  headers: string[];
+  rows: Array<{ rowNum: number; data: Record<string, unknown> }>;
 }
 
-export function buildImportPlan(
+/**
+ * Scans the top 15 rows to automatically skip company title / banner rows
+ * and detect the true table header row (supporting English, Arabic, and day 1..31 headers).
+ */
+function extractSheetTable(workbook: XLSX.WorkBook, sheetName: string): ExtractedSheetTable {
+  const sheet = workbook.Sheets[sheetName];
+  if (!sheet) return { headers: [], rows: [] };
+
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+  if (!matrix.length) return { headers: [], rows: [] };
+
+  let bestHeaderIdx = 0;
+  let bestScore = -1;
+  const scanLimit = Math.min(15, matrix.length);
+
+  for (let i = 0; i < scanLimit; i++) {
+    const row = matrix[i];
+    if (!Array.isArray(row)) continue;
+    let nonEmpty = 0;
+    let matched = 0;
+    let dayCols = 0;
+    for (const cell of row) {
+      const s = normStr(cell);
+      if (!s) continue;
+      nonEmpty += 1;
+      if (KNOWN_HEADER_KEYS.has(normKey(s))) matched += 1;
+      if (/^(?:[1-9]|[12]\d|3[01])$/.test(s)) dayCols += 1;
+    }
+    if (nonEmpty < 2) continue;
+    const score = matched * 10 + (dayCols >= 7 ? dayCols * 4 : 0) + nonEmpty;
+    if (score > bestScore) {
+      bestScore = score;
+      bestHeaderIdx = i;
+    }
+  }
+
+  const rawHeaderRow = Array.isArray(matrix[bestHeaderIdx]) ? matrix[bestHeaderIdx] : [];
+  const headers = rawHeaderRow.map((cell, colIdx) => {
+    const s = normStr(cell);
+    return s || `__col_${colIdx}`;
+  });
+
+  const rows: Array<{ rowNum: number; data: Record<string, unknown> }> = [];
+  for (let r = bestHeaderIdx + 1; r < matrix.length; r++) {
+    const arr = matrix[r];
+    if (!Array.isArray(arr)) continue;
+    const hasAnyValue = arr.some((c) => !isEmptyCell(c));
+    if (!hasAnyValue) continue;
+    const obj: Record<string, unknown> = {};
+    for (let c = 0; c < headers.length; c++) {
+      obj[headers[c]] = arr[c] ?? '';
+    }
+    rows.push({ rowNum: r + 1, data: obj });
+  }
+
+  return { headers, rows };
+}
+
+/**
+ * Detects which app section an Excel sheet belongs to using both the sheet name
+ * and its detected column headers.
+ */
+export function detectSheetTarget(workbook: XLSX.WorkBook, sheetName: string): ExcelImportTarget | 'ignore' {
+  const sn = sheetName.toLowerCase();
+  const { headers } = extractSheetTable(workbook, sheetName);
+  const hSet = new Set(headers.map(normKey));
+  const hasAny = (list: string[]) => list.some((k) => hSet.has(normKey(k)));
+  const dayCount = headers.filter((h) => /^(?:[1-9]|[12]\d|3[01])$/.test(normStr(h))).length;
+
+  // Strong header fingerprint first for attendance sheets
+  if (dayCount >= 7) return 'attendance';
+
+  // Sheet name keywords (EN & AR)
+  if (sn.includes('attend') || sn.includes('حضور')) return 'attendance';
+  if (sn.includes('driver pen') || sn.includes('driver_pen') || sn.includes('مخالفات السائق')) return 'driver-penalties';
+  if (sn.includes('car pen') || sn.includes('traffic') || sn.includes('violation') || sn.includes('مخالفات السيارات') || sn.includes('مرور')) {
+    return 'car-penalties';
+  }
+  if (sn.includes('issue') || sn.includes('offline') || sn.includes('breakdown') || sn.includes('عطل') || sn.includes('أعطال') || sn.includes('توقف')) {
+    return 'fleet-issues';
+  }
+  if (sn.includes('customer') || sn.includes('سيارات العميل') || sn.includes('عملاء')) return 'customer-cars';
+  if (sn.includes('trip') || sn.includes('رحل')) return 'trips';
+  if (sn.includes('voucher') || sn.includes('cash') || sn.includes('exchange') || sn.includes('صرف') || sn.includes('نقد')) return 'vouchers';
+  if (sn.includes('employee') || sn.includes('payroll') || sn.includes('staff') || sn.includes('salary') || sn.includes('موظف') || sn.includes('رواتب')) {
+    return 'employees';
+  }
+  if (sn.includes('driver') || sn.includes('fleet') || sn.includes('سائق') || sn.includes('أسطول')) return 'drivers';
+
+  // Fallback: column header scoring
+  if (hasAny(['Voucher No', 'Paid To', 'Beneficiary', 'Payment Method', 'رقم السند', 'المستفيد'])) return 'vouchers';
+  if (hasAny(['Violation No', 'Batch Date', 'رقم المخالفة', 'تاريخ الكشف'])) return 'car-penalties';
+  if (hasAny(['Penalty Type', 'نوع المخالفة'])) return 'driver-penalties';
+  if (hasAny(['Basic Salary', 'Allowances', 'Deductions', 'Designation', 'الراتب الأساسي', 'المسمى الوظيفي'])) return 'employees';
+  if (hasAny(['Trip No', 'Departure Date', 'Delivery Date', 'Cargo', 'رقم الرحلة', 'تاريخ المغادرة'])) return 'trips';
+  if (hasAny(['Issue', 'Problem', 'Penalty Amount', 'العطل', 'المشكلة'])) return 'fleet-issues';
+  if (hasAny(['Date Received', 'Date Delivered', 'List Date', 'Make', 'تاريخ الاستلام', 'تاريخ التسليم', 'الماركة'])) return 'customer-cars';
+  if (hasAny(['Driver Name', 'Iqama No', 'Plate No', 'اسم السائق', 'رقم الإقامة', 'رقم اللوحة'])) return 'drivers';
+
+  return 'ignore';
+}
+
+/**
+ * Finds the sheet in the workbook that best matches the requested target section.
+ */
+export function findBestSheetForTarget(workbook: XLSX.WorkBook, target: ExcelImportTarget): string {
+  for (const name of workbook.SheetNames) {
+    if (detectSheetTarget(workbook, name) === target) return name;
+  }
+  return workbook.SheetNames[0] ?? '';
+}
+
+function emptyCounts(): ImportCounts {
+  return { newCount: 0, updateCount: 0, unchangedCount: 0, skipCount: 0 };
+}
+
+function isEmptyFieldValue(val: unknown): boolean {
+  if (val === null || val === undefined) return true;
+  if (typeof val === 'string') return val.trim() === '';
+  return false;
+}
+
+function fmtVal(val: unknown): string {
+  if (val === null || val === undefined || String(val).trim() === '') return '—';
+  return String(val);
+}
+
+/**
+ * Non-destructive smart merge helper:
+ * - Never overwrites an existing value with a blank Excel value.
+ * - Tracks exact field changes so identical rows are classified as "unchanged".
+ * - In `fill-missing` mode, only fills fields that are currently blank.
+ */
+function mergeFieldStr<T extends object>(
+  current: T,
+  field: keyof T,
+  incoming: string,
+  label: string,
+  updateMode: ImportUpdateMode,
+  changes: FieldChange[]
+): string {
+  const prev = normStr(current[field] as unknown);
+  if (!incoming) return prev;
+  if (prev === incoming) return prev;
+  if (updateMode === 'new-only') return prev;
+  if (updateMode === 'fill-missing' && !isEmptyFieldValue(prev)) return prev;
+  changes.push({ field: label, from: fmtVal(prev), to: incoming });
+  return incoming;
+}
+
+function mergeFieldNum<T extends object>(
+  current: T,
+  field: keyof T,
+  incoming: number | null,
+  label: string,
+  updateMode: ImportUpdateMode,
+  changes: FieldChange[],
+  treatZeroAsMissing = false
+): number {
+  const prev = Number(current[field] ?? 0);
+  if (incoming === null) return prev;
+  if (prev === incoming) return prev;
+  if (updateMode === 'new-only') return prev;
+  if (updateMode === 'fill-missing' && !(treatZeroAsMissing && prev === 0)) return prev;
+  changes.push({ field: label, from: String(prev), to: String(incoming) });
+  return incoming;
+}
+
+function formatChangesText(changes: FieldChange[]): string {
+  return changes.map((c) => `${c.field}: ${c.from} → ${c.to}`).join(' · ');
+}
+
+function findMatchingDriver(
+  drivers: Driver[],
+  driverName: string,
+  iqamaNo: string,
+  plateNo: string
+): Driver | undefined {
+  if (iqamaNo) {
+    const byIqama = drivers.find((d) => normCompare(d.iqamaNo) === normCompare(iqamaNo));
+    if (byIqama) return byIqama;
+  }
+  if (driverName) {
+    const needle = normCompare(driverName);
+    const byName = drivers.find(
+      (d) => normCompare(d.nameEn) === needle || (d.nameAr && normCompare(d.nameAr) === needle)
+    );
+    if (byName) return byName;
+  }
+  if (plateNo) {
+    const byPlate = drivers.find((d) => d.plateNo && normCompare(d.plateNo) === normCompare(plateNo));
+    if (byPlate) return byPlate;
+  }
+  return undefined;
+}
+
+function findMatchingEmployee(employees: Employee[], name: string, iqamaNo: string): Employee | undefined {
+  if (iqamaNo) {
+    const byIqama = employees.find((e) => normCompare(e.iqamaNo) === normCompare(iqamaNo));
+    if (byIqama) return byIqama;
+  }
+  if (name) {
+    const needle = normCompare(name);
+    return employees.find(
+      (e) => normCompare(e.nameEn) === needle || (e.nameAr && normCompare(e.nameAr) === needle)
+    );
+  }
+  return undefined;
+}
+
+function processSheetIntoState(
   target: ExcelImportTarget,
   workbook: XLSX.WorkBook,
   sheetName: string,
-  current: WorkspaceSnapshotData,
-  options: { updateExisting: boolean; attendanceMonthKey: string }
-): ImportPlan {
-  const rawRows = getSheetRows(workbook, sheetName);
+  working: WorkspaceSnapshotData,
+  options: ImportOptions
+): { rows: ImportPreviewRow[]; counts: ImportCounts } {
+  const { rows: tableRows } = extractSheetTable(workbook, sheetName);
   const rows: ImportPreviewRow[] = [];
-  let newCount = 0;
-  let updateCount = 0;
-  let skipCount = 0;
-  const nextData: Partial<WorkspaceSnapshotData> = {};
+  const counts = emptyCounts();
+  const mode = options.updateMode;
 
   const track = (action: PreviewAction) => {
-    if (action === 'new') newCount += 1;
-    else if (action === 'update') updateCount += 1;
-    else skipCount += 1;
+    if (action === 'new') counts.newCount += 1;
+    else if (action === 'update') counts.updateCount += 1;
+    else if (action === 'unchanged') counts.unchangedCount += 1;
+    else counts.skipCount += 1;
   };
 
   if (target === 'drivers') {
-    const list = [...current.drivers];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const nameEn = normStr(pick(m, ['Driver Name', 'Name', 'Name En', 'Driver', 'اسم السائق', 'الاسم']));
-      if (!nameEn) {
+    const list = [...working.drivers];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const nameEn = pickStr(m, ['Driver Name', 'Name', 'Name En', 'Driver', 'اسم السائق', 'الاسم']);
+      const nameAr = pickStr(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية']);
+      const iqamaNo = pickStr(m, ['Iqama No', 'Iqama', 'ID No', 'رقم الإقامة', 'الإقامة']);
+      if (!nameEn && !nameAr) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: '—', summary: '', reason: 'Missing driver name' });
-        return;
+        rows.push({ rowNum, sheetName, target, action: 'skip', label: '—', summary: '', reason: 'Missing driver name' });
+        continue;
       }
-      const iqamaNo = normStr(pick(m, ['Iqama No', 'Iqama', 'ID No', 'رقم الإقامة', 'الإقامة']));
       const matchIdx = list.findIndex(
         (d) =>
           (iqamaNo && normCompare(d.iqamaNo) === normCompare(iqamaNo)) ||
-          normCompare(d.nameEn) === normCompare(nameEn)
+          (nameEn && normCompare(d.nameEn) === normCompare(nameEn)) ||
+          (nameAr && d.nameAr && normCompare(d.nameAr) === normCompare(nameAr))
       );
-      const statusRaw = pick(m, ['Status', 'الحالة']);
-      const status = statusRaw ? parseDriverStatus(statusRaw) : matchIdx >= 0 ? list[matchIdx].status : 'Current';
 
-      const base: Driver = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('drv'),
-        driverNo: normStr(pick(m, ['No', '#', 'Driver No', 'رقم'])) || (matchIdx >= 0 ? list[matchIdx].driverNo : String(list.length + 1)),
-        nameEn,
-        nameAr: normStr(pick(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية'])) || (matchIdx >= 0 ? list[matchIdx].nameAr : ''),
-        iqamaNo: iqamaNo || (matchIdx >= 0 ? list[matchIdx].iqamaNo : ''),
-        mobile: normStr(pick(m, ['Mobile', 'Phone', 'Mobile No', 'رقم الجوال', 'الجوال'])) || (matchIdx >= 0 ? list[matchIdx].mobile : ''),
-        carType: normStr(pick(m, ['Car Type', 'Vehicle Type', 'Vehicle', 'نوع المركبة'])) || (matchIdx >= 0 ? list[matchIdx].carType : ''),
-        plateNo: normStr(pick(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة'])) || (matchIdx >= 0 ? list[matchIdx].plateNo : ''),
-        plateAr: normStr(pick(m, ['Plate Arabic', 'Plate Ar', 'اللوحة بالعربية'])) || (matchIdx >= 0 ? list[matchIdx].plateAr : ''),
-        branch: normStr(pick(m, ['Branch', 'City', 'الفرع'])) || (matchIdx >= 0 ? list[matchIdx].branch : 'Jeddah'),
-        joiningDate: parseDateIso(pick(m, ['Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق'])) || (matchIdx >= 0 ? list[matchIdx].joiningDate : ''),
-        leftDate: parseDateIso(pick(m, ['Left Date', 'Fired Date', 'Exit Date', 'تاريخ المغادرة', 'تاريخ الفصل'])) || (matchIdx >= 0 ? list[matchIdx].leftDate : ''),
-        status,
-        notes: normStr(pick(m, ['Notes', 'Remarks', 'ملاحظات'])) || (matchIdx >= 0 ? list[matchIdx].notes : ''),
-      };
+      const statusParsed = parseDriverStatus(pickRaw(m, ['Status', 'الحالة']).value);
+      const driverNoIn = pickStr(m, ['No', '#', 'Driver No', 'رقم']);
+      const mobileIn = pickStr(m, ['Mobile', 'Phone', 'Mobile No', 'رقم الجوال', 'الجوال']);
+      const carTypeIn = pickStr(m, ['Car Type', 'Vehicle Type', 'Vehicle', 'نوع المركبة']);
+      const plateNoIn = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const plateArIn = pickStr(m, ['Plate Arabic', 'Plate Ar', 'اللوحة بالعربية']);
+      const branchIn = pickStr(m, ['Branch', 'City', 'الفرع']);
+      const joiningDateIn = pickDate(m, ['Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق']);
+      const leftDateIn = pickDate(m, ['Left Date', 'Fired Date', 'Exit Date', 'تاريخ المغادرة', 'تاريخ الفصل']);
+      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
 
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: nameEn, summary: `${status} · ${base.plateNo || '—'}`, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: Driver = {
+          ...existing,
+          driverNo: mergeFieldStr(existing, 'driverNo', driverNoIn, 'No', mode, changes),
+          nameEn: mergeFieldStr(existing, 'nameEn', nameEn, 'Name', mode, changes),
+          nameAr: mergeFieldStr(existing, 'nameAr', nameAr, 'Arabic Name', mode, changes),
+          iqamaNo: mergeFieldStr(existing, 'iqamaNo', iqamaNo, 'Iqama', mode, changes),
+          mobile: mergeFieldStr(existing, 'mobile', mobileIn, 'Mobile', mode, changes),
+          carType: mergeFieldStr(existing, 'carType', carTypeIn, 'Car Type', mode, changes),
+          plateNo: mergeFieldStr(existing, 'plateNo', plateNoIn, 'Plate', mode, changes),
+          plateAr: mergeFieldStr(existing, 'plateAr', plateArIn, 'Plate Ar', mode, changes),
+          branch: mergeFieldStr(existing, 'branch', branchIn, 'Branch', mode, changes),
+          joiningDate: mergeFieldStr(existing, 'joiningDate', joiningDateIn, 'Joined', mode, changes),
+          leftDate: mergeFieldStr(existing, 'leftDate', leftDateIn, 'Exit Date', mode, changes),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+          notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
+        };
+
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.nameEn || updated.nameAr || '—',
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.nameEn || existing.nameAr || '—',
+            summary: `${existing.status} · ${existing.plateNo || '—'}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = base;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: nameEn, summary: `${status} · ${base.plateNo || '—'}`, record: base });
       } else {
-        list.push(base);
+        const created: Driver = {
+          id: makeSafeId('drv'),
+          driverNo: driverNoIn || String(list.length + 1),
+          nameEn: nameEn || nameAr,
+          nameAr,
+          iqamaNo,
+          mobile: mobileIn,
+          carType: carTypeIn,
+          plateNo: plateNoIn,
+          plateAr: plateArIn,
+          branch: branchIn || 'Jeddah',
+          joiningDate: joiningDateIn,
+          leftDate: leftDateIn,
+          status: statusParsed ?? 'Current',
+          notes: notesIn,
+        };
+        list.push(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: nameEn, summary: `${status} · ${base.plateNo || '—'}`, record: base });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.nameEn,
+          summary: `${created.status} · ${created.plateNo || '—'}${created.iqamaNo ? ` · ${created.iqamaNo}` : ''}`,
+          record: created,
+        });
       }
-    });
-    nextData.drivers = list;
-  } else if (target === 'trips') {
-    const list = [...current.trips];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const driverName = normStr(pick(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']));
-      const origin = normStr(pick(m, ['Origin', 'From', 'من'])) || 'Jeddah';
-      const destination = normStr(pick(m, ['Destination', 'To', 'إلى', 'الى'])) || 'Riyadh';
-      if (!driverName) {
-        track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: '—', summary: `${origin} → ${destination}`, reason: 'Missing driver name' });
-        return;
-      }
-      const tripNo = normStr(pick(m, ['Trip No', 'Trip #', 'No', 'رقم الرحلة']));
-      const departureDate = parseDateIso(pick(m, ['Departure Date', 'Departure', 'Date', 'تاريخ المغادرة', 'التاريخ']));
-      const deliveryDate = parseDateIso(pick(m, ['Delivery Date', 'Delivery', 'تاريخ التسليم']));
-      const matchedDriver = current.drivers.find(
-        (d) =>
-          normCompare(d.nameEn) === normCompare(driverName) ||
-          (d.nameAr && normCompare(d.nameAr) === normCompare(driverName))
-      );
-      const driverId = matchedDriver?.id ?? makeSafeId('drv');
-      const matchIdx = list.findIndex(
-        (t) =>
-          (tripNo && normCompare(t.tripNo) === normCompare(tripNo)) ||
-          (normCompare(t.driverName) === normCompare(driverName) &&
-            departureDate &&
-            t.departureDate === departureDate &&
-            normCompare(t.origin) === normCompare(origin) &&
-            normCompare(t.destination) === normCompare(destination))
-      );
-      const status = parseTripStatus(pick(m, ['Status', 'الحالة']));
-      const rec: Trip = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('trp'),
-        tripNo: tripNo || (matchIdx >= 0 ? list[matchIdx].tripNo : `TRP-${String(list.length + 1).padStart(3, '0')}`),
-        driverId: matchedDriver?.id ?? (matchIdx >= 0 ? list[matchIdx].driverId : driverId),
-        driverName: matchedDriver?.nameEn ?? driverName,
-        departureDate,
-        deliveryDate,
-        origin,
-        destination,
-        cargo: normStr(pick(m, ['Cargo', 'Load', 'الحمولة'])),
-        status,
-        notes: normStr(pick(m, ['Notes', 'Remarks', 'ملاحظات'])),
-      };
-      if (!matchedDriver && matchIdx < 0) {
-        track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: driverName, summary: `${origin} → ${destination}`, reason: 'Driver not found in Drivers list' });
-        return;
-      }
-      if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: rec.driverName, summary: `${origin} → ${destination}`, reason: 'Already exists' });
-          return;
-        }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: rec.driverName, summary: `${origin} → ${destination} · ${status}`, record: rec });
-      } else {
-        list.unshift(rec);
-        track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: rec.driverName, summary: `${origin} → ${destination} · ${status}`, record: rec });
-      }
-    });
-    nextData.trips = list;
+    }
+    working.drivers = list;
   } else if (target === 'employees') {
-    const list = [...current.employees];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const nameEn = normStr(pick(m, ['Employee Name', 'Name', 'Name En', 'اسم الموظف', 'الاسم']));
-      if (!nameEn) {
+    const list = [...working.employees];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const nameEn = pickStr(m, ['Employee Name', 'Name', 'Name En', 'Employee', 'اسم الموظف', 'الاسم']);
+      const nameAr = pickStr(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية']);
+      const iqamaNo = pickStr(m, ['Iqama No', 'Iqama', 'رقم الإقامة', 'الإقامة']);
+      if (!nameEn && !nameAr) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: '—', summary: '', reason: 'Missing employee name' });
-        return;
+        rows.push({ rowNum, sheetName, target, action: 'skip', label: '—', summary: '', reason: 'Missing employee name' });
+        continue;
       }
-      const iqamaNo = normStr(pick(m, ['Iqama No', 'Iqama', 'رقم الإقامة', 'الإقامة']));
       const matchIdx = list.findIndex(
         (e) =>
           (iqamaNo && normCompare(e.iqamaNo) === normCompare(iqamaNo)) ||
-          normCompare(e.nameEn) === normCompare(nameEn)
+          (nameEn && normCompare(e.nameEn) === normCompare(nameEn)) ||
+          (nameAr && e.nameAr && normCompare(e.nameAr) === normCompare(nameAr))
       );
-      const rec: Employee = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('emp'),
-        serialNo: matchIdx >= 0 ? list[matchIdx].serialNo : list.length + 1,
-        nameEn,
-        nameAr: normStr(pick(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية'])) || (matchIdx >= 0 ? list[matchIdx].nameAr : ''),
-        designationEn: normStr(pick(m, ['Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي'])) || (matchIdx >= 0 ? list[matchIdx].designationEn : 'Staff'),
-        designationAr: normStr(pick(m, ['Designation Ar', 'المسمى بالعربية'])) || (matchIdx >= 0 ? list[matchIdx].designationAr : ''),
-        iqamaNo: iqamaNo || (matchIdx >= 0 ? list[matchIdx].iqamaNo : ''),
-        mobile: normStr(pick(m, ['Mobile', 'Phone', 'رقم الجوال', 'الجوال'])) || (matchIdx >= 0 ? list[matchIdx].mobile : ''),
-        dateOfBirth: parseDateIso(pick(m, ['DOB', 'Date of Birth', 'تاريخ الميلاد'])) || (matchIdx >= 0 ? list[matchIdx].dateOfBirth : ''),
-        joiningDate: parseDateIso(pick(m, ['Joining Date', 'Join Date', 'تاريخ الالتحاق'])) || (matchIdx >= 0 ? list[matchIdx].joiningDate : ''),
-        branch: normStr(pick(m, ['Branch', 'City', 'الفرع'])) || (matchIdx >= 0 ? list[matchIdx].branch : 'Jeddah'),
-        basicSalary: parseNum(pick(m, ['Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي']), matchIdx >= 0 ? list[matchIdx].basicSalary : 0),
-        allowances: parseNum(pick(m, ['Allowances', 'Allowance', 'البدلات']), matchIdx >= 0 ? list[matchIdx].allowances : 0),
-        deductions: parseNum(pick(m, ['Deductions', 'Deduction', 'الخصومات']), matchIdx >= 0 ? list[matchIdx].deductions : 0),
-        notes: normStr(pick(m, ['Notes', 'Remarks', 'ملاحظات'])) || (matchIdx >= 0 ? list[matchIdx].notes : ''),
-      };
-      const net = Math.max(0, rec.basicSalary + rec.allowances - rec.deductions);
+
+      const designationEnIn = pickStr(m, ['Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي']);
+      const designationArIn = pickStr(m, ['Designation Ar', 'المسمى بالعربية']);
+      const mobileIn = pickStr(m, ['Mobile', 'Phone', 'رقم الجوال', 'الجوال']);
+      const dobIn = pickDate(m, ['DOB', 'Date of Birth', 'تاريخ الميلاد']);
+      const joiningIn = pickDate(m, ['Joining Date', 'Join Date', 'تاريخ الالتحاق']);
+      const branchIn = pickStr(m, ['Branch', 'City', 'الفرع']);
+      const basicIn = pickNum(m, ['Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي']);
+      const allowIn = pickNum(m, ['Allowances', 'Allowance', 'البدلات']);
+      const deductIn = pickNum(m, ['Deductions', 'Deduction', 'الخصومات']);
+      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
+
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: nameEn, summary: `Net ${net} SAR`, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: Employee = {
+          ...existing,
+          nameEn: mergeFieldStr(existing, 'nameEn', nameEn, 'Name', mode, changes),
+          nameAr: mergeFieldStr(existing, 'nameAr', nameAr, 'Arabic Name', mode, changes),
+          designationEn: mergeFieldStr(existing, 'designationEn', designationEnIn, 'Designation', mode, changes),
+          designationAr: mergeFieldStr(existing, 'designationAr', designationArIn, 'Designation Ar', mode, changes),
+          iqamaNo: mergeFieldStr(existing, 'iqamaNo', iqamaNo, 'Iqama', mode, changes),
+          mobile: mergeFieldStr(existing, 'mobile', mobileIn, 'Mobile', mode, changes),
+          dateOfBirth: mergeFieldStr(existing, 'dateOfBirth', dobIn, 'DOB', mode, changes),
+          joiningDate: mergeFieldStr(existing, 'joiningDate', joiningIn, 'Joined', mode, changes),
+          branch: mergeFieldStr(existing, 'branch', branchIn, 'Branch', mode, changes),
+          basicSalary: mergeFieldNum(existing, 'basicSalary', basicIn, 'Basic Salary', mode, changes, true),
+          allowances: mergeFieldNum(existing, 'allowances', allowIn, 'Allowances', mode, changes, true),
+          deductions: mergeFieldNum(existing, 'deductions', deductIn, 'Deductions', mode, changes, false),
+          notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.nameEn,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          const net = Math.max(0, existing.basicSalary + existing.allowances - existing.deductions);
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.nameEn,
+            summary: `Net ${net} SAR · ${existing.branch}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: nameEn, summary: `Net ${net} SAR · ${rec.branch}`, record: rec });
       } else {
-        list.push(rec);
+        const created: Employee = {
+          id: makeSafeId('emp'),
+          serialNo: list.length + 1,
+          nameEn: nameEn || nameAr,
+          nameAr,
+          designationEn: designationEnIn || 'Staff',
+          designationAr: designationArIn,
+          iqamaNo,
+          mobile: mobileIn,
+          dateOfBirth: dobIn,
+          joiningDate: joiningIn,
+          branch: branchIn || 'Jeddah',
+          basicSalary: basicIn ?? 0,
+          allowances: allowIn ?? 0,
+          deductions: deductIn ?? 0,
+          notes: notesIn,
+        };
+        const net = Math.max(0, created.basicSalary + created.allowances - created.deductions);
+        list.push(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: nameEn, summary: `Net ${net} SAR · ${rec.branch}`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.nameEn,
+          summary: `Net ${net} SAR · ${created.branch}`,
+          record: created,
+        });
       }
-    });
-    nextData.employees = list;
+    }
+    working.employees = list;
   } else if (target === 'attendance') {
     const monthKey = options.attendanceMonthKey || new Date().toISOString().slice(0, 7);
-    const list = current.attendance.map((s) => ({
-      ...s,
-      records: { ...s.records },
-    }));
+    const list = working.attendance.map((s) => ({ ...s, records: { ...s.records } }));
     let sheetIdx = list.findIndex((s) => s.monthKey === monthKey);
     if (sheetIdx < 0) {
       list.push({ id: monthKey, monthKey, records: {} });
@@ -414,284 +770,858 @@ export function buildImportPlan(
     }
     const sheet = list[sheetIdx];
 
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const empName = normStr(pick(m, ['Employee', 'Employee Name', 'Name', 'اسم الموظف', 'الموظف']));
-      const iqama = normStr(pick(m, ['Iqama', 'Iqama No', 'رقم الإقامة']));
-      const emp = current.employees.find(
-        (e) =>
-          (iqama && normCompare(e.iqamaNo) === normCompare(iqama)) ||
-          (empName && (normCompare(e.nameEn) === normCompare(empName) || normCompare(e.nameAr) === normCompare(empName)))
-      );
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const empName = pickStr(m, ['Employee', 'Employee Name', 'Name', 'اسم الموظف', 'الموظف']);
+      const iqama = pickStr(m, ['Iqama', 'Iqama No', 'رقم الإقامة']);
+      const emp = findMatchingEmployee(working.employees, empName, iqama);
       if (!emp) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: empName || '—', summary: monthKey, reason: 'Employee not found' });
-        return;
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: empName || iqama || '—',
+          summary: monthKey,
+          reason: 'Employee not found in software',
+        });
+        continue;
       }
 
-      const dayMap: Record<string, AttendanceCode> = { ...(sheet.records[emp.id] ?? {}) };
-      let changedDays = 0;
-      for (const [k, v] of Object.entries(raw)) {
+      const prevDays = sheet.records[emp.id] ?? {};
+      const nextDays: Record<string, AttendanceCode> = { ...prevDays };
+      const changes: FieldChange[] = [];
+
+      for (const [k, v] of Object.entries(data)) {
         const cleanDay = k.trim();
-        if (/^(?:[1-9]|[12]\d|3[01])$/.test(cleanDay)) {
-          const code = parseAttendanceCode(v);
-          if (code || normStr(v) === '') {
-            dayMap[String(Number(cleanDay))] = code;
-            if (code) changedDays += 1;
-          }
-        }
+        if (!/^(?:[1-9]|[12]\d|3[01])$/.test(cleanDay)) continue;
+        const code = parseAttendanceCode(v);
+        if (!code) continue; // never erase existing attendance with blank cell
+        const dayKey = String(Number(cleanDay));
+        const prevCode = prevDays[dayKey] ?? '';
+        if (prevCode === code) continue;
+        if (mode === 'new-only') continue;
+        if (mode === 'fill-missing' && prevCode !== '') continue;
+        nextDays[dayKey] = code;
+        changes.push({ field: `D${dayKey}`, from: prevCode || '—', to: code });
       }
-      sheet.records[emp.id] = dayMap;
-      track('update');
-      rows.push({ rowNum: idx + 2, action: 'update', label: emp.nameEn, summary: `${monthKey} · ${changedDays} days marked` });
-    });
-    nextData.attendance = list;
-  } else if (target === 'vouchers') {
-    const list = [...current.vouchers];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const voucherNo = normStr(pick(m, ['Voucher No', 'Voucher #', 'Ref', 'No', 'رقم السند', 'رقم الأمر']));
-      const paidToEn = normStr(pick(m, ['Paid To', 'Beneficiary', 'Paid To En', 'Payee', 'يصرف لـ', 'المستفيد']));
-      const amount = parseNum(pick(m, ['Amount', 'Total', 'SAR', 'المبلغ']), 0);
-      if (!paidToEn || amount <= 0) {
-        track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: paidToEn || '—', summary: `${amount} SAR`, reason: 'Missing payee or amount' });
-        return;
-      }
-      const date = parseDateIso(pick(m, ['Date', 'التاريخ'])) || new Date().toISOString().slice(0, 10);
-      const monthKey = /^\d{4}-\d{2}/.test(date) ? date.slice(0, 7) : new Date().toISOString().slice(0, 7);
-      const matchIdx = voucherNo ? list.findIndex((v) => normCompare(v.voucherNo) === normCompare(voucherNo)) : -1;
 
-      const rec: Voucher = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('vch'),
-        voucherNo: voucherNo || `EO-${String(list.length + 1).padStart(3, '0')}`,
-        date,
-        monthKey,
-        paidToEn,
-        paidToAr: normStr(pick(m, ['Paid To Ar', 'Arabic Name', 'المستفيد بالعربية'])),
-        descriptionEn: normStr(pick(m, ['Description', 'Details', 'Reason', 'البيان', 'الوصف'])) || 'Imported voucher',
-        descriptionAr: normStr(pick(m, ['Description Ar', 'البيان بالعربية'])),
-        invoiceNo: normStr(pick(m, ['Invoice No', 'Invoice', 'رقم الفاتورة'])),
-        paymentMethod: parsePaymentMethod(pick(m, ['Payment Method', 'Method', 'طريقة الدفع'])),
-        amount,
-        preparedBy: normStr(pick(m, ['Prepared By', 'إعداد'])),
-        source: parseVoucherSource(pick(m, ['Source', 'Type', 'المصدر'])),
-        notes: normStr(pick(m, ['Notes', 'Remarks', 'ملاحظات'])),
-      };
-
-      if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: rec.voucherNo, summary: `${paidToEn} · ${amount} SAR`, reason: 'Already exists' });
-          return;
-        }
-        list[matchIdx] = rec;
+      if (changes.length > 0) {
+        sheet.records[emp.id] = nextDays;
         track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: rec.voucherNo, summary: `${paidToEn} · ${amount} SAR`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'update',
+          label: emp.nameEn,
+          summary: `${monthKey} · ${formatChangesText(changes.slice(0, 6))}${changes.length > 6 ? ` (+${changes.length - 6} more)` : ''}`,
+          changes,
+        });
       } else {
-        list.unshift(rec);
-        track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: rec.voucherNo, summary: `${paidToEn} · ${amount} SAR`, record: rec });
+        track('unchanged');
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'unchanged',
+          label: emp.nameEn,
+          summary: monthKey,
+          reason: mode === 'new-only' ? 'Skipped (new-only mode)' : 'Already up to date',
+        });
       }
-    });
-    nextData.vouchers = list;
-  } else if (target === 'driver-penalties') {
-    const list = [...current.driverPenalties];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const driverName = normStr(pick(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']));
-      const amount = parseNum(pick(m, ['Amount', 'Penalty Amount', 'المبلغ', 'الغرامة']), 0);
-      const matchedDriver = current.drivers.find(
-        (d) =>
-          normCompare(d.nameEn) === normCompare(driverName) ||
-          (d.nameAr && normCompare(d.nameAr) === normCompare(driverName))
-      );
-      if (!driverName || !matchedDriver || amount <= 0) {
+    }
+    working.attendance = list;
+  } else if (target === 'trips') {
+    const list = [...working.trips];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const driverName = pickStr(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']);
+      const iqamaNo = pickStr(m, ['Iqama', 'Iqama No', 'رقم الإقامة']);
+      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة']);
+      const origin = pickStr(m, ['Origin', 'From', 'من']);
+      const destination = pickStr(m, ['Destination', 'To', 'إلى', 'الى']);
+      const tripNo = pickStr(m, ['Trip No', 'Trip #', 'No', 'رقم الرحلة']);
+      const departureDate = pickDate(m, ['Departure Date', 'Departure', 'Date', 'تاريخ المغادرة', 'التاريخ']);
+      const deliveryDate = pickDate(m, ['Delivery Date', 'Delivery', 'تاريخ التسليم']);
+      const cargoIn = pickStr(m, ['Cargo', 'Load', 'الحمولة']);
+      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
+      const statusParsed = parseTripStatus(pickRaw(m, ['Status', 'الحالة']).value);
+
+      const matchedDriver = findMatchingDriver(working.drivers, driverName, iqamaNo, plateNo);
+      if (!driverName && !matchedDriver) {
         track('skip');
         rows.push({
-          rowNum: idx + 2,
+          rowNum,
+          sheetName,
+          target,
           action: 'skip',
-          label: driverName || '—',
-          summary: `${amount} SAR`,
-          reason: !matchedDriver ? 'Driver not found' : 'Missing amount',
+          label: '—',
+          summary: `${origin || '—'} → ${destination || '—'}`,
+          reason: 'Missing driver name',
         });
-        return;
+        continue;
       }
-      const date = parseDateIso(pick(m, ['Date', 'التاريخ'])) || new Date().toISOString().slice(0, 10);
-      const penaltyType = normStr(pick(m, ['Penalty Type', 'Type', 'نوع المخالفة'])) || 'Other';
+
+      const matchIdx = list.findIndex(
+        (t) =>
+          (tripNo && normCompare(t.tripNo) === normCompare(tripNo)) ||
+          ((matchedDriver ? t.driverId === matchedDriver.id : normCompare(t.driverName) === normCompare(driverName)) &&
+            departureDate &&
+            t.departureDate === departureDate &&
+            (!origin || normCompare(t.origin) === normCompare(origin)) &&
+            (!destination || normCompare(t.destination) === normCompare(destination)))
+      );
+
+      if (matchIdx >= 0) {
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: Trip = {
+          ...existing,
+          tripNo: mergeFieldStr(existing, 'tripNo', tripNo, 'Trip No', mode, changes),
+          driverId: matchedDriver?.id ?? existing.driverId,
+          driverName: matchedDriver?.nameEn ?? existing.driverName,
+          departureDate: mergeFieldStr(existing, 'departureDate', departureDate, 'Departure', mode, changes),
+          deliveryDate: mergeFieldStr(existing, 'deliveryDate', deliveryDate, 'Delivery', mode, changes),
+          origin: mergeFieldStr(existing, 'origin', origin, 'From', mode, changes),
+          destination: mergeFieldStr(existing, 'destination', destination, 'To', mode, changes),
+          cargo: mergeFieldStr(existing, 'cargo', cargoIn, 'Cargo', mode, changes),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+          notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.driverName,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.driverName,
+            summary: `${existing.origin} → ${existing.destination} · ${existing.status}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
+        }
+      } else {
+        if (!matchedDriver) {
+          track('skip');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'skip',
+            label: driverName,
+            summary: `${origin || '—'} → ${destination || '—'}`,
+            reason: 'Driver not found in Drivers list',
+          });
+          continue;
+        }
+        const created: Trip = {
+          id: makeSafeId('trp'),
+          tripNo: tripNo || `TRP-${String(list.length + 1).padStart(3, '0')}`,
+          driverId: matchedDriver.id,
+          driverName: matchedDriver.nameEn,
+          departureDate,
+          deliveryDate,
+          origin: origin || 'Jeddah',
+          destination: destination || 'Riyadh',
+          cargo: cargoIn,
+          status: statusParsed ?? 'Completed',
+          notes: notesIn,
+        };
+        list.unshift(created);
+        track('new');
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.driverName,
+          summary: `${created.origin} → ${created.destination} · ${created.status}`,
+          record: created,
+        });
+      }
+    }
+    working.trips = list;
+  } else if (target === 'vouchers') {
+    const list = [...working.vouchers];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const voucherNo = pickStr(m, ['Voucher No', 'Voucher #', 'Ref', 'No', 'رقم السند', 'رقم الأمر']);
+      const paidToEn = pickStr(m, ['Paid To', 'Beneficiary', 'Paid To En', 'Payee', 'يصرف لـ', 'المستفيد']);
+      const amountIn = pickNum(m, ['Amount', 'Total', 'SAR', 'المبلغ']);
+      const dateIn = pickDate(m, ['Date', 'التاريخ']);
+      if (!paidToEn || amountIn === null || amountIn <= 0) {
+        track('skip');
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: paidToEn || voucherNo || '—',
+          summary: amountIn !== null ? `${amountIn} SAR` : '',
+          reason: 'Missing payee or amount',
+        });
+        continue;
+      }
+
+      const matchIdx = list.findIndex(
+        (v) =>
+          (voucherNo && normCompare(v.voucherNo) === normCompare(voucherNo)) ||
+          (dateIn && v.date === dateIn && v.amount === amountIn && normCompare(v.paidToEn) === normCompare(paidToEn))
+      );
+
+      const paidToArIn = pickStr(m, ['Paid To Ar', 'Arabic Name', 'المستفيد بالعربية']);
+      const descEnIn = pickStr(m, ['Description', 'Details', 'Reason', 'البيان', 'الوصف']);
+      const descArIn = pickStr(m, ['Description Ar', 'البيان بالعربية']);
+      const invoiceNoIn = pickStr(m, ['Invoice No', 'Invoice', 'رقم الفاتورة']);
+      const methodParsed = parsePaymentMethod(pickRaw(m, ['Payment Method', 'Method', 'طريقة الدفع']).value);
+      const preparedByIn = pickStr(m, ['Prepared By', 'إعداد']);
+      const sourceParsed = parseVoucherSource(pickRaw(m, ['Source', 'Type', 'المصدر']).value);
+      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
+
+      if (matchIdx >= 0) {
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const nextDate = mergeFieldStr(existing, 'date', dateIn, 'Date', mode, changes);
+        const updated: Voucher = {
+          ...existing,
+          voucherNo: mergeFieldStr(existing, 'voucherNo', voucherNo, 'Voucher No', mode, changes),
+          date: nextDate,
+          monthKey: /^\d{4}-\d{2}/.test(nextDate) ? nextDate.slice(0, 7) : existing.monthKey,
+          paidToEn: mergeFieldStr(existing, 'paidToEn', paidToEn, 'Paid To', mode, changes),
+          paidToAr: mergeFieldStr(existing, 'paidToAr', paidToArIn, 'Paid To Ar', mode, changes),
+          descriptionEn: mergeFieldStr(existing, 'descriptionEn', descEnIn, 'Description', mode, changes),
+          descriptionAr: mergeFieldStr(existing, 'descriptionAr', descArIn, 'Description Ar', mode, changes),
+          invoiceNo: mergeFieldStr(existing, 'invoiceNo', invoiceNoIn, 'Invoice No', mode, changes),
+          paymentMethod:
+            methodParsed && methodParsed !== existing.paymentMethod && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Method', from: existing.paymentMethod, to: methodParsed }), methodParsed)
+              : existing.paymentMethod,
+          amount: mergeFieldNum(existing, 'amount', amountIn, 'Amount', mode, changes, true),
+          preparedBy: mergeFieldStr(existing, 'preparedBy', preparedByIn, 'Prepared By', mode, changes),
+          source:
+            sourceParsed && sourceParsed !== existing.source && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Source', from: existing.source, to: sourceParsed }), sourceParsed)
+              : existing.source,
+          notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.voucherNo,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.voucherNo,
+            summary: `${existing.paidToEn} · ${existing.amount} SAR`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
+        }
+      } else {
+        const finalDate = dateIn || new Date().toISOString().slice(0, 10);
+        const created: Voucher = {
+          id: makeSafeId('vch'),
+          voucherNo: voucherNo || `EO-${String(list.length + 1).padStart(3, '0')}`,
+          date: finalDate,
+          monthKey: /^\d{4}-\d{2}/.test(finalDate) ? finalDate.slice(0, 7) : new Date().toISOString().slice(0, 7),
+          paidToEn,
+          paidToAr: paidToArIn,
+          descriptionEn: descEnIn || 'Imported voucher',
+          descriptionAr: descArIn,
+          invoiceNo: invoiceNoIn,
+          paymentMethod: methodParsed ?? 'Cash',
+          amount: amountIn,
+          preparedBy: preparedByIn,
+          source: sourceParsed ?? 'Exchange Order',
+          notes: notesIn,
+        };
+        list.unshift(created);
+        track('new');
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.voucherNo,
+          summary: `${created.paidToEn} · ${created.amount} SAR`,
+          record: created,
+        });
+      }
+    }
+    working.vouchers = list;
+  } else if (target === 'driver-penalties') {
+    const list = [...working.driverPenalties];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const driverName = pickStr(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']);
+      const iqamaNo = pickStr(m, ['Iqama', 'Iqama No', 'رقم الإقامة']);
+      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة']);
+      const amountIn = pickNum(m, ['Amount', 'Penalty Amount', 'المبلغ', 'الغرامة']);
+      const matchedDriver = findMatchingDriver(working.drivers, driverName, iqamaNo, plateNo);
+      if (!matchedDriver || amountIn === null || amountIn <= 0) {
+        track('skip');
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: driverName || iqamaNo || '—',
+          summary: amountIn !== null ? `${amountIn} SAR` : '',
+          reason: !matchedDriver ? 'Driver not found in software' : 'Missing amount',
+        });
+        continue;
+      }
+
+      const dateIn = pickDate(m, ['Date', 'التاريخ']);
+      const timeIn = pickStr(m, ['Time', 'الوقت']);
+      const penaltyType = pickStr(m, ['Penalty Type', 'Type', 'نوع المخالفة']) || 'Other';
+      const remarksIn = pickStr(m, ['Remarks', 'Notes', 'ملاحظات']);
+      const statusParsed = parseDriverPenaltyStatus(pickRaw(m, ['Status', 'الحالة']).value);
+
       const matchIdx = list.findIndex(
         (p) =>
           p.driverId === matchedDriver.id &&
-          p.date === date &&
-          p.amount === amount &&
+          (!dateIn || p.date === dateIn) &&
+          p.amount === amountIn &&
           normCompare(p.penaltyType) === normCompare(penaltyType)
       );
-      const rec: DriverPenalty = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('dpen'),
-        driverId: matchedDriver.id,
-        driverName: matchedDriver.nameEn,
-        date,
-        time: normStr(pick(m, ['Time', 'الوقت'])),
-        penaltyType,
-        remarks: normStr(pick(m, ['Remarks', 'Notes', 'ملاحظات'])),
-        amount,
-        status: parseDriverPenaltyStatus(pick(m, ['Status', 'الحالة'])),
-      };
+
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: rec.driverName, summary: `${penaltyType} · ${amount} SAR`, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: DriverPenalty = {
+          ...existing,
+          time: mergeFieldStr(existing, 'time', timeIn, 'Time', mode, changes),
+          remarks: mergeFieldStr(existing, 'remarks', remarksIn, 'Remarks', mode, changes),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.driverName,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.driverName,
+            summary: `${existing.penaltyType} · ${existing.amount} SAR`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: rec.driverName, summary: `${penaltyType} · ${amount} SAR`, record: rec });
       } else {
-        list.unshift(rec);
+        const created: DriverPenalty = {
+          id: makeSafeId('dpen'),
+          driverId: matchedDriver.id,
+          driverName: matchedDriver.nameEn,
+          date: dateIn || new Date().toISOString().slice(0, 10),
+          time: timeIn,
+          penaltyType,
+          remarks: remarksIn,
+          amount: amountIn,
+          status: statusParsed ?? 'Outstanding',
+        };
+        list.unshift(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: rec.driverName, summary: `${penaltyType} · ${amount} SAR`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.driverName,
+          summary: `${created.penaltyType} · ${created.amount} SAR`,
+          record: created,
+        });
       }
-    });
-    nextData.driverPenalties = list;
+    }
+    working.driverPenalties = list;
   } else if (target === 'car-penalties') {
-    const list = [...current.carPenalties];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const plateNo = normStr(pick(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']));
-      const amount = parseNum(pick(m, ['Amount', 'Fine', 'المبلغ', 'الغرامة']), 0);
-      if (!plateNo || amount <= 0) {
+    const list = [...working.carPenalties];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const amountIn = pickNum(m, ['Amount', 'Fine', 'المبلغ', 'الغرامة']);
+      if (!plateNo || amountIn === null || amountIn <= 0) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: plateNo || '—', summary: `${amount} SAR`, reason: 'Missing plate or amount' });
-        return;
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: plateNo || '—',
+          summary: amountIn !== null ? `${amountIn} SAR` : '',
+          reason: 'Missing plate or amount',
+        });
+        continue;
       }
-      const violationNo = normStr(pick(m, ['Violation No', 'Violation #', 'Ticket No', 'رقم المخالفة']));
-      const date = parseDateIso(pick(m, ['Date', 'التاريخ']));
-      const batchDate = parseDateIso(pick(m, ['Batch Date', 'Report Date', 'تاريخ الكشف'])) || date || new Date().toISOString().slice(0, 10);
+
+      const violationNo = pickStr(m, ['Violation No', 'Violation #', 'Ticket No', 'رقم المخالفة']);
+      const dateIn = pickDate(m, ['Date', 'التاريخ']);
+      const batchDateIn = pickDate(m, ['Batch Date', 'Report Date', 'تاريخ الكشف']);
+      const markIn = pickStr(m, ['Mark', 'Car Type', 'Vehicle', 'النوع', 'العلامة']);
+      const timeIn = pickStr(m, ['Time', 'الوقت']);
+      const cityIn = pickStr(m, ['City', 'المدينة']);
+      const remarksIn = pickStr(m, ['Remarks', 'Notes', 'ملاحظات']);
+      const statusParsed = parseCarPenaltyStatus(pickRaw(m, ['Status', 'الحالة']).value);
+
       const matchIdx = list.findIndex(
         (c) =>
           (violationNo && normCompare(c.violationNo) === normCompare(violationNo)) ||
-          (normCompare(c.plateNo) === normCompare(plateNo) && date && c.date === date && c.amount === amount)
+          (normCompare(c.plateNo) === normCompare(plateNo) && dateIn && c.date === dateIn && c.amount === amountIn)
       );
-      const rec: CarPenalty = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('cpen'),
-        batchDate,
-        serialNo: matchIdx >= 0 ? list[matchIdx].serialNo : list.length + 1,
-        mark: normStr(pick(m, ['Mark', 'Car Type', 'Vehicle', 'النوع', 'العلامة'])),
-        plateNo,
-        amount,
-        date,
-        time: normStr(pick(m, ['Time', 'الوقت'])),
-        city: normStr(pick(m, ['City', 'المدينة'])),
-        violationNo,
-        remarks: normStr(pick(m, ['Remarks', 'Notes', 'ملاحظات'])),
-        status: parseCarPenaltyStatus(pick(m, ['Status', 'الحالة'])),
-      };
+
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: plateNo, summary: `${amount} SAR · ${rec.status}`, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: CarPenalty = {
+          ...existing,
+          batchDate: mergeFieldStr(existing, 'batchDate', batchDateIn, 'Batch Date', mode, changes),
+          mark: mergeFieldStr(existing, 'mark', markIn, 'Mark', mode, changes),
+          plateNo: mergeFieldStr(existing, 'plateNo', plateNo, 'Plate', mode, changes),
+          amount: mergeFieldNum(existing, 'amount', amountIn, 'Amount', mode, changes, true),
+          date: mergeFieldStr(existing, 'date', dateIn, 'Date', mode, changes),
+          time: mergeFieldStr(existing, 'time', timeIn, 'Time', mode, changes),
+          city: mergeFieldStr(existing, 'city', cityIn, 'City', mode, changes),
+          violationNo: mergeFieldStr(existing, 'violationNo', violationNo, 'Violation No', mode, changes),
+          remarks: mergeFieldStr(existing, 'remarks', remarksIn, 'Remarks', mode, changes),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.plateNo,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.plateNo,
+            summary: `${existing.amount} SAR · ${existing.status}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: plateNo, summary: `${amount} SAR · ${rec.status}`, record: rec });
       } else {
-        list.unshift(rec);
+        const created: CarPenalty = {
+          id: makeSafeId('cpen'),
+          batchDate: batchDateIn || dateIn || new Date().toISOString().slice(0, 10),
+          serialNo: list.length + 1,
+          mark: markIn,
+          plateNo,
+          amount: amountIn,
+          date: dateIn,
+          time: timeIn,
+          city: cityIn,
+          violationNo,
+          remarks: remarksIn,
+          status: statusParsed ?? 'Unpaid',
+        };
+        list.unshift(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: plateNo, summary: `${amount} SAR · ${rec.status}`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.plateNo,
+          summary: `${created.amount} SAR · ${created.status}`,
+          record: created,
+        });
       }
-    });
-    nextData.carPenalties = list;
+    }
+    working.carPenalties = list;
   } else if (target === 'fleet-issues') {
-    const list = [...current.fleetIssues];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const plateNo = normStr(pick(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']));
-      const issue = normStr(pick(m, ['Issue', 'Problem', 'Description', 'العطل', 'المشكلة']));
+    const list = [...working.fleetIssues];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const issue = pickStr(m, ['Issue', 'Problem', 'Description', 'العطل', 'المشكلة']);
       if (!plateNo || !issue) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: plateNo || '—', summary: issue, reason: 'Missing plate or issue' });
-        return;
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: plateNo || '—',
+          summary: issue,
+          reason: 'Missing plate or issue',
+        });
+        continue;
       }
-      const date = parseDateIso(pick(m, ['Date', 'التاريخ'])) || new Date().toISOString().slice(0, 10);
+
+      const dateIn = pickDate(m, ['Date', 'التاريخ']);
+      const companyIn = pickStr(m, ['Company', 'Client', 'Customer', 'الشركة', 'العميل']);
+      const carTypeIn = pickStr(m, ['Car Type', 'Vehicle Type', 'نوع المركبة']);
+      const penaltyIn = pickNum(m, ['Penalty Amount', 'Penalty', 'Amount', 'الغرامة', 'المبلغ']);
+      const statusParsed = parseFleetIssueStatus(pickRaw(m, ['Status', 'الحالة']).value);
+
       const matchIdx = list.findIndex(
-        (f) => normCompare(f.plateNo) === normCompare(plateNo) && f.date === date && normCompare(f.issue) === normCompare(issue)
+        (f) =>
+          normCompare(f.plateNo) === normCompare(plateNo) &&
+          (!dateIn || f.date === dateIn) &&
+          normCompare(f.issue) === normCompare(issue)
       );
-      const rec: FleetIssue = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('iss'),
-        date,
-        company: normStr(pick(m, ['Company', 'Client', 'Customer', 'الشركة', 'العميل'])) || 'DAYIM',
-        carType: normStr(pick(m, ['Car Type', 'Vehicle Type', 'نوع المركبة'])),
-        plateNo,
-        issue,
-        penaltyAmount: parseNum(pick(m, ['Penalty Amount', 'Penalty', 'Amount', 'الغرامة', 'المبلغ']), 0),
-        status: parseFleetIssueStatus(pick(m, ['Status', 'الحالة'])),
-      };
+
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: plateNo, summary: issue, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: FleetIssue = {
+          ...existing,
+          company: mergeFieldStr(existing, 'company', companyIn, 'Company', mode, changes),
+          carType: mergeFieldStr(existing, 'carType', carTypeIn, 'Car Type', mode, changes),
+          penaltyAmount: mergeFieldNum(existing, 'penaltyAmount', penaltyIn, 'Penalty', mode, changes, false),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.plateNo,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.plateNo,
+            summary: `${existing.issue} · ${existing.status}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: plateNo, summary: `${issue} · ${rec.status}`, record: rec });
       } else {
-        list.unshift(rec);
+        const created: FleetIssue = {
+          id: makeSafeId('iss'),
+          date: dateIn || new Date().toISOString().slice(0, 10),
+          company: companyIn || 'DAYIM',
+          carType: carTypeIn,
+          plateNo,
+          issue,
+          penaltyAmount: penaltyIn ?? 0,
+          status: statusParsed ?? 'Open',
+        };
+        list.unshift(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: plateNo, summary: `${issue} · ${rec.status}`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.plateNo,
+          summary: `${created.issue} · ${created.status}`,
+          record: created,
+        });
       }
-    });
-    nextData.fleetIssues = list;
+    }
+    working.fleetIssues = list;
   } else if (target === 'customer-cars') {
-    const list = [...current.customerCars];
-    rawRows.forEach((raw, idx) => {
-      const m = buildRowMap(raw);
-      const plateNo = normStr(pick(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']));
-      const make = normStr(pick(m, ['Make', 'Model', 'Car', 'Brand', 'الشركة المصنعة', 'الماركة', 'السيارة']));
+    const list = [...working.customerCars];
+    for (const { rowNum, data } of tableRows) {
+      const m = buildRowMap(data);
+      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const makeIn = pickStr(m, ['Make', 'Model', 'Car', 'Brand', 'الشركة المصنعة', 'الماركة', 'السيارة']);
       if (!plateNo) {
         track('skip');
-        rows.push({ rowNum: idx + 2, action: 'skip', label: '—', summary: make, reason: 'Missing plate number' });
-        return;
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'skip',
+          label: '—',
+          summary: makeIn,
+          reason: 'Missing plate number',
+        });
+        continue;
       }
-      const listDate = parseDateIso(pick(m, ['List Date', 'Date', 'تاريخ القائمة', 'التاريخ']));
+
+      const listDateIn = pickDate(m, ['List Date', 'Date', 'تاريخ القائمة', 'التاريخ']);
+      const vehicleTypeIn = pickStr(m, ['Vehicle Type', 'Type', 'نوع المركبة']);
+      const originIn = pickStr(m, ['Origin', 'From', 'من']);
+      const destIn = pickStr(m, ['Destination', 'To', 'إلى', 'الى']);
+      const receivedIn = pickDate(m, ['Date Received', 'Received', 'تاريخ الاستلام']);
+      const deliveredIn = pickDate(m, ['Date Delivered', 'Delivered', 'تاريخ التسليم']);
+      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
+      const statusParsed = parseCustomerCarStatus(pickRaw(m, ['Status', 'الحالة']).value);
+
       const matchIdx = list.findIndex((c) => normCompare(c.plateNo) === normCompare(plateNo));
-      const rec: CustomerCar = {
-        id: matchIdx >= 0 ? list[matchIdx].id : makeSafeId('ccar'),
-        serialNo: matchIdx >= 0 ? list[matchIdx].serialNo : list.length + 1,
-        listDate: listDate || (matchIdx >= 0 ? list[matchIdx].listDate : new Date().toISOString().slice(0, 10)),
-        vehicleType: normStr(pick(m, ['Vehicle Type', 'Type', 'نوع المركبة'])) || (matchIdx >= 0 ? list[matchIdx].vehicleType : ''),
-        make: make || (matchIdx >= 0 ? list[matchIdx].make : 'Car'),
-        plateNo,
-        origin: normStr(pick(m, ['Origin', 'From', 'من'])) || (matchIdx >= 0 ? list[matchIdx].origin : ''),
-        destination: normStr(pick(m, ['Destination', 'To', 'إلى', 'الى'])) || (matchIdx >= 0 ? list[matchIdx].destination : ''),
-        status: parseCustomerCarStatus(pick(m, ['Status', 'الحالة'])),
-        dateReceived: parseDateIso(pick(m, ['Date Received', 'Received', 'تاريخ الاستلام'])) || (matchIdx >= 0 ? list[matchIdx].dateReceived : ''),
-        dateDelivered: parseDateIso(pick(m, ['Date Delivered', 'Delivered', 'تاريخ التسليم'])) || (matchIdx >= 0 ? list[matchIdx].dateDelivered : ''),
-        notes: normStr(pick(m, ['Notes', 'Remarks', 'ملاحظات'])) || (matchIdx >= 0 ? list[matchIdx].notes : ''),
-      };
       if (matchIdx >= 0) {
-        if (!options.updateExisting) {
-          track('skip');
-          rows.push({ rowNum: idx + 2, action: 'skip', label: plateNo, summary: `${rec.make} · ${rec.status}`, reason: 'Already exists' });
-          return;
+        const existing = list[matchIdx];
+        const changes: FieldChange[] = [];
+        const updated: CustomerCar = {
+          ...existing,
+          listDate: mergeFieldStr(existing, 'listDate', listDateIn, 'List Date', mode, changes),
+          vehicleType: mergeFieldStr(existing, 'vehicleType', vehicleTypeIn, 'Type', mode, changes),
+          make: mergeFieldStr(existing, 'make', makeIn, 'Make', mode, changes),
+          origin: mergeFieldStr(existing, 'origin', originIn, 'From', mode, changes),
+          destination: mergeFieldStr(existing, 'destination', destIn, 'To', mode, changes),
+          dateReceived: mergeFieldStr(existing, 'dateReceived', receivedIn, 'Received', mode, changes),
+          dateDelivered: mergeFieldStr(existing, 'dateDelivered', deliveredIn, 'Delivered', mode, changes),
+          notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
+          status:
+            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+              : existing.status,
+        };
+        if (changes.length > 0) {
+          list[matchIdx] = updated;
+          track('update');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'update',
+            label: updated.plateNo,
+            summary: formatChangesText(changes),
+            changes,
+            record: updated,
+          });
+        } else {
+          track('unchanged');
+          rows.push({
+            rowNum,
+            sheetName,
+            target,
+            action: 'unchanged',
+            label: existing.plateNo,
+            summary: `${existing.make} · ${existing.status}`,
+            reason: mode === 'new-only' ? 'Already exists (kept)' : 'Already up to date',
+          });
         }
-        list[matchIdx] = rec;
-        track('update');
-        rows.push({ rowNum: idx + 2, action: 'update', label: plateNo, summary: `${rec.make} · ${rec.status}`, record: rec });
       } else {
-        list.push(rec);
+        const created: CustomerCar = {
+          id: makeSafeId('ccar'),
+          serialNo: list.length + 1,
+          listDate: listDateIn || new Date().toISOString().slice(0, 10),
+          vehicleType: vehicleTypeIn,
+          make: makeIn || 'Car',
+          plateNo,
+          origin: originIn,
+          destination: destIn,
+          status: statusParsed ?? 'Present Here',
+          dateReceived: receivedIn,
+          dateDelivered: deliveredIn,
+          notes: notesIn,
+        };
+        list.push(created);
         track('new');
-        rows.push({ rowNum: idx + 2, action: 'new', label: plateNo, summary: `${rec.make} · ${rec.status}`, record: rec });
+        rows.push({
+          rowNum,
+          sheetName,
+          target,
+          action: 'new',
+          label: created.plateNo,
+          summary: `${created.make} · ${created.status}`,
+          record: created,
+        });
       }
-    });
-    nextData.customerCars = list;
+    }
+    working.customerCars = list;
+  }
+
+  return { rows, counts };
+}
+
+function targetToSnapshotKey(target: ExcelImportTarget): keyof WorkspaceSnapshotData {
+  switch (target) {
+    case 'drivers':
+      return 'drivers';
+    case 'trips':
+      return 'trips';
+    case 'employees':
+      return 'employees';
+    case 'attendance':
+      return 'attendance';
+    case 'vouchers':
+      return 'vouchers';
+    case 'driver-penalties':
+      return 'driverPenalties';
+    case 'car-penalties':
+      return 'carPenalties';
+    case 'fleet-issues':
+      return 'fleetIssues';
+    case 'customer-cars':
+      return 'customerCars';
+  }
+}
+
+const TARGET_PRIORITY: Record<ExcelImportTarget, number> = {
+  drivers: 1,
+  employees: 2,
+  trips: 3,
+  attendance: 4,
+  vouchers: 5,
+  'driver-penalties': 6,
+  'car-penalties': 7,
+  'fleet-issues': 8,
+  'customer-cars': 9,
+};
+
+export function buildImportPlan(
+  target: ExcelImportTarget,
+  workbook: XLSX.WorkBook,
+  sheetName: string,
+  current: WorkspaceSnapshotData,
+  options: ImportOptions
+): ImportPlan {
+  const working: WorkspaceSnapshotData = {
+    drivers: [...current.drivers],
+    trips: [...current.trips],
+    employees: [...current.employees],
+    attendance: current.attendance.map((s) => ({ ...s, records: { ...s.records } })),
+    vouchers: [...current.vouchers],
+    driverPenalties: [...current.driverPenalties],
+    carPenalties: [...current.carPenalties],
+    fleetIssues: [...current.fleetIssues],
+    customerCars: [...current.customerCars],
+  };
+
+  const { rows, counts } = processSheetIntoState(target, workbook, sheetName, working, options);
+  const nextData: Partial<WorkspaceSnapshotData> = {};
+  if (counts.newCount > 0 || counts.updateCount > 0) {
+    const key = targetToSnapshotKey(target);
+    // Assign typed slice safely
+    (nextData as Record<string, unknown>)[key] = working[key];
+  }
+
+  return { target, rows, counts, nextData };
+}
+
+/**
+ * Smart multi-sheet sync across an entire Excel workbook.
+ * Automatically checks every sheet, runs Drivers & Employees first so linked rows
+ * (Trips, Driver Penalties, Attendance) match immediately, and returns exact diffs.
+ */
+export function buildWorkbookSyncPlan(
+  workbook: XLSX.WorkBook,
+  sheetTargets: Record<string, ExcelImportTarget | 'ignore'>,
+  current: WorkspaceSnapshotData,
+  options: ImportOptions
+): WorkbookSyncPlan {
+  const working: WorkspaceSnapshotData = {
+    drivers: [...current.drivers],
+    trips: [...current.trips],
+    employees: [...current.employees],
+    attendance: current.attendance.map((s) => ({ ...s, records: { ...s.records } })),
+    vouchers: [...current.vouchers],
+    driverPenalties: [...current.driverPenalties],
+    carPenalties: [...current.carPenalties],
+    fleetIssues: [...current.fleetIssues],
+    customerCars: [...current.customerCars],
+  };
+
+  const orderedNames = [...workbook.SheetNames].sort((a, b) => {
+    const ta = sheetTargets[a] ?? 'ignore';
+    const tb = sheetTargets[b] ?? 'ignore';
+    const pa = ta === 'ignore' ? 99 : TARGET_PRIORITY[ta];
+    const pb = tb === 'ignore' ? 99 : TARGET_PRIORITY[tb];
+    return pa - pb;
+  });
+
+  const resultMap = new Map<string, SheetSyncResult>();
+  const allRows: ImportPreviewRow[] = [];
+  const totals = emptyCounts();
+  const changedSet = new Set<ExcelImportTarget>();
+
+  for (const name of orderedNames) {
+    const target = sheetTargets[name] ?? 'ignore';
+    if (target === 'ignore') {
+      resultMap.set(name, { sheetName: name, target: 'ignore', rows: [], counts: emptyCounts() });
+      continue;
+    }
+    const { rows, counts } = processSheetIntoState(target, workbook, name, working, options);
+    resultMap.set(name, { sheetName: name, target, rows, counts });
+    allRows.push(...rows);
+    totals.newCount += counts.newCount;
+    totals.updateCount += counts.updateCount;
+    totals.unchangedCount += counts.unchangedCount;
+    totals.skipCount += counts.skipCount;
+    if (counts.newCount > 0 || counts.updateCount > 0) {
+      changedSet.add(target);
+    }
+  }
+
+  const nextData: Partial<WorkspaceSnapshotData> = {};
+  for (const target of changedSet) {
+    const key = targetToSnapshotKey(target);
+    (nextData as Record<string, unknown>)[key] = working[key];
   }
 
   return {
-    target,
-    rows,
-    counts: { newCount, updateCount, skipCount },
+    sheets: workbook.SheetNames.map(
+      (name) => resultMap.get(name) ?? { sheetName: name, target: 'ignore', rows: [], counts: emptyCounts() }
+    ),
+    rows: allRows,
+    counts: totals,
     nextData,
+    changedTargets: Array.from(changedSet),
   };
 }

@@ -1,76 +1,96 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, FileSpreadsheet, Loader2, Upload } from 'lucide-react';
+import { CheckCircle2, FileSpreadsheet, Layers, Loader2, ShieldCheck, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
-import { buildImportPlan, readExcelFile, type ParsedWorkbook } from '../utils/excelImport';
+import {
+  buildImportPlan,
+  buildWorkbookSyncPlan,
+  detectSheetTarget,
+  findBestSheetForTarget,
+  readExcelFile,
+  type ImportPreviewRow,
+  type ImportUpdateMode,
+  type ParsedWorkbook,
+} from '../utils/excelImport';
 import { EXCEL_IMPORT_EVENT, type ExcelImportTarget } from '../utils/excelImportEvent';
 import { Modal } from './Modal';
 
-const TARGET_OPTIONS: Array<{ id: ExcelImportTarget; labelEn: string; labelAr: string; hintEn: string; hintAr: string }> = [
+type ImportMode = 'auto' | 'single';
+type PreviewFilter = 'changes' | 'new' | 'update' | 'unchanged' | 'skip';
+
+const TARGET_OPTIONS: Array<{
+  id: ExcelImportTarget;
+  labelEn: string;
+  labelAr: string;
+  hintEn: string;
+  hintAr: string;
+}> = [
   {
     id: 'drivers',
     labelEn: 'Drivers & Fleet',
     labelAr: 'السائقون والأسطول',
-    hintEn: 'Columns: Driver Name, Arabic Name, Iqama No, Mobile, Car Type, Plate No, Branch, Joining Date, Left Date, Status (Current / Left / Fired)',
-    hintAr: 'الأعمدة: اسم السائق، الاسم بالعربية، رقم الإقامة، الجوال، نوع المركبة، رقم اللوحة، الفرع، الحالة (Current / Left / Fired)',
+    hintEn: 'Driver Name, Arabic Name, Iqama No, Mobile, Car Type, Plate No, Branch, Joining Date, Left Date, Status (Current / Left / Fired)',
+    hintAr: 'اسم السائق، الاسم بالعربية، رقم الإقامة، الجوال، نوع المركبة، رقم اللوحة، الفرع، الحالة (Current / Left / Fired)',
   },
   {
     id: 'trips',
     labelEn: 'Trips Log',
     labelAr: 'سجل الرحلات',
-    hintEn: 'Columns: Trip No, Driver, Departure Date, Delivery Date, Origin, Destination, Cargo, Status',
-    hintAr: 'الأعمدة: رقم الرحلة، السائق، تاريخ المغادرة، تاريخ التسليم، من، إلى، الحمولة، الحالة',
+    hintEn: 'Trip No, Driver (or Iqama / Plate), Departure Date, Delivery Date, Origin, Destination, Cargo, Status',
+    hintAr: 'رقم الرحلة، السائق (أو الإقامة / اللوحة)، تاريخ المغادرة، تاريخ التسليم، من، إلى، الحمولة، الحالة',
   },
   {
     id: 'employees',
     labelEn: 'Employees & Payroll',
     labelAr: 'الموظفون والرواتب',
-    hintEn: 'Columns: Employee Name, Arabic Name, Designation, Iqama No, Mobile, Branch, Basic Salary, Allowances, Deductions',
-    hintAr: 'الأعمدة: اسم الموظف، المسمى الوظيفي، الإقامة، الجوال، الفرع، الراتب الأساسي، البدلات، الخصومات',
+    hintEn: 'Employee Name, Arabic Name, Designation, Iqama No, Mobile, Branch, Basic Salary, Allowances, Deductions',
+    hintAr: 'اسم الموظف، المسمى الوظيفي، الإقامة، الجوال، الفرع، الراتب الأساسي، البدلات، الخصومات',
   },
   {
     id: 'attendance',
     labelEn: 'Office Attendance',
     labelAr: 'حضور الموظفين',
-    hintEn: 'Columns: Employee Name (or Iqama) plus day columns 1, 2, 3 ... 31 with codes P / A / L / S / H / W',
-    hintAr: 'الأعمدة: اسم الموظف (أو الإقامة) وأعمدة الأيام 1 إلى 31 بالرموز P / A / L / S / H / W',
+    hintEn: 'Employee Name (or Iqama) plus day columns 1..31 with codes P / A / L / S / H / W',
+    hintAr: 'اسم الموظف (أو الإقامة) وأعمدة الأيام 1 إلى 31 بالرموز P / A / L / S / H / W',
   },
   {
     id: 'vouchers',
     labelEn: 'Cash & Vouchers',
     labelAr: 'النقد وأوامر الصرف',
-    hintEn: 'Columns: Voucher No, Date, Paid To, Description, Invoice No, Payment Method, Amount, Source',
-    hintAr: 'الأعمدة: رقم السند، التاريخ، المستفيد، البيان، رقم الفاتورة، طريقة الدفع، المبلغ، المصدر',
+    hintEn: 'Voucher No, Date, Paid To, Description, Invoice No, Payment Method, Amount, Source',
+    hintAr: 'رقم السند، التاريخ، المستفيد، البيان، رقم الفاتورة، طريقة الدفع، المبلغ، المصدر',
   },
   {
     id: 'driver-penalties',
     labelEn: 'Driver Penalties',
     labelAr: 'مخالفات السائقين',
-    hintEn: 'Columns: Driver, Date, Penalty Type, Amount, Status, Remarks',
-    hintAr: 'الأعمدة: السائق، التاريخ، نوع المخالفة، المبلغ، الحالة، ملاحظات',
+    hintEn: 'Driver (or Iqama / Plate), Date, Penalty Type, Amount, Status, Remarks',
+    hintAr: 'السائق (أو الإقامة / اللوحة)، التاريخ، نوع المخالفة، المبلغ، الحالة، ملاحظات',
   },
   {
     id: 'car-penalties',
     labelEn: 'Traffic Violations',
     labelAr: 'المخالفات المرورية',
-    hintEn: 'Columns: Plate No, Amount, Date, Violation No, City, Mark, Status, Remarks',
-    hintAr: 'الأعمدة: رقم اللوحة، المبلغ، التاريخ، رقم المخالفة، المدينة، النوع، الحالة',
+    hintEn: 'Plate No, Amount, Date, Violation No, City, Mark, Status, Remarks',
+    hintAr: 'رقم اللوحة، المبلغ، التاريخ، رقم المخالفة، المدينة، النوع، الحالة',
   },
   {
     id: 'fleet-issues',
     labelEn: 'Fleet Issues',
     labelAr: 'أعطال الأسطول',
-    hintEn: 'Columns: Date, Company, Car Type, Plate No, Issue, Penalty Amount, Status',
-    hintAr: 'الأعمدة: التاريخ، الشركة، نوع المركبة، رقم اللوحة، العطل، الغرامة، الحالة',
+    hintEn: 'Date, Company, Car Type, Plate No, Issue, Penalty Amount, Status',
+    hintAr: 'التاريخ، الشركة، نوع المركبة، رقم اللوحة، العطل، الغرامة، الحالة',
   },
   {
     id: 'customer-cars',
     labelEn: 'Customer Cars',
     labelAr: 'سيارات العملاء',
-    hintEn: 'Columns: Plate No, Make, Vehicle Type, Origin, Destination, List Date, Date Received, Date Delivered, Status',
-    hintAr: 'الأعمدة: رقم اللوحة، الماركة، نوع المركبة، من، إلى، تاريخ الاستلام، تاريخ التسليم، الحالة',
+    hintEn: 'Plate No, Make, Vehicle Type, Origin, Destination, List Date, Date Received, Date Delivered, Status',
+    hintAr: 'رقم اللوحة، الماركة، نوع المركبة، من، إلى، تاريخ الاستلام، تاريخ التسليم، الحالة',
   },
 ];
+
+const TARGET_MAP = new Map(TARGET_OPTIONS.map((o) => [o.id, o]));
 
 export function ExcelImportModal() {
   const {
@@ -89,12 +109,15 @@ export function ExcelImportModal() {
   const { isAr, t } = useLanguage();
 
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<ImportMode>('auto');
   const [target, setTarget] = useState<ExcelImportTarget>('drivers');
   const [parsed, setParsed] = useState<ParsedWorkbook | null>(null);
   const [fileName, setFileName] = useState('');
   const [sheetName, setSheetName] = useState('');
-  const [updateExisting, setUpdateExisting] = useState(true);
+  const [sheetTargets, setSheetTargets] = useState<Record<string, ExcelImportTarget | 'ignore'>>({});
+  const [updateMode, setUpdateMode] = useState<ImportUpdateMode>('update-and-fill');
   const [attendanceMonth, setAttendanceMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('changes');
   const [busy, setBusy] = useState(false);
   const [readingFile, setReadingFile] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -102,17 +125,24 @@ export function ExcelImportModal() {
   useEffect(() => {
     const handler = (event: Event) => {
       const custom = event as CustomEvent<ExcelImportTarget | undefined>;
-      if (custom.detail) setTarget(custom.detail);
+      if (custom.detail) {
+        setTarget(custom.detail);
+        setMode('single');
+      } else {
+        setMode('auto');
+      }
       setParsed(null);
       setFileName('');
       setSheetName('');
+      setSheetTargets({});
+      setPreviewFilter('changes');
       setOpen(true);
     };
     window.addEventListener(EXCEL_IMPORT_EVENT, handler);
     return () => window.removeEventListener(EXCEL_IMPORT_EVENT, handler);
   }, []);
 
-  const targetMeta = TARGET_OPTIONS.find((opt) => opt.id === target) ?? TARGET_OPTIONS[0];
+  const targetMeta = TARGET_MAP.get(target) ?? TARGET_OPTIONS[0];
 
   const handleFile = async (file: File | undefined) => {
     if (!file) return;
@@ -123,9 +153,17 @@ export function ExcelImportModal() {
         showToast(t('This Excel file has no sheets.', 'ملف الإكسل لا يحتوي على أي أوراق عمل.'), 'error');
         return;
       }
+      const detected: Record<string, ExcelImportTarget | 'ignore'> = {};
+      for (const name of wb.sheetNames) {
+        detected[name] = detectSheetTarget(wb.workbook, name);
+      }
       setParsed(wb);
       setFileName(file.name);
-      setSheetName(wb.sheetNames[0]);
+      setSheetTargets(detected);
+      setSheetName(findBestSheetForTarget(wb.workbook, target));
+      setPreviewFilter('changes');
+
+      // If opened in single mode with a multi-sheet file and user's sheet didn't match but others did, keep chosen sheet easy to switch
     } catch {
       showToast(t('Could not read Excel/CSV file.', 'تعذر قراءة ملف الإكسل أو CSV.'), 'error');
     } finally {
@@ -133,56 +171,77 @@ export function ExcelImportModal() {
     }
   };
 
-  const plan = useMemo(() => {
-    if (!parsed || !sheetName) return null;
-    return buildImportPlan(
-      target,
-      parsed.workbook,
-      sheetName,
-      {
-        drivers,
-        trips,
-        employees,
-        attendance,
-        vouchers,
-        driverPenalties,
-        carPenalties,
-        fleetIssues,
-        customerCars,
-      },
-      { updateExisting, attendanceMonthKey: attendanceMonth }
-    );
-  }, [
-    parsed,
-    sheetName,
-    target,
-    updateExisting,
-    attendanceMonth,
-    drivers,
-    trips,
-    employees,
-    attendance,
-    vouchers,
-    driverPenalties,
-    carPenalties,
-    fleetIssues,
-    customerCars,
-  ]);
+  const snapshot = useMemo(
+    () => ({
+      drivers,
+      trips,
+      employees,
+      attendance,
+      vouchers,
+      driverPenalties,
+      carPenalties,
+      fleetIssues,
+      customerCars,
+    }),
+    [drivers, trips, employees, attendance, vouchers, driverPenalties, carPenalties, fleetIssues, customerCars]
+  );
+
+  const singlePlan = useMemo(() => {
+    if (!parsed || mode !== 'single' || !sheetName) return null;
+    return buildImportPlan(target, parsed.workbook, sheetName, snapshot, {
+      updateMode,
+      attendanceMonthKey: attendanceMonth,
+    });
+  }, [parsed, mode, sheetName, target, snapshot, updateMode, attendanceMonth]);
+
+  const workbookPlan = useMemo(() => {
+    if (!parsed || mode !== 'auto') return null;
+    return buildWorkbookSyncPlan(parsed.workbook, sheetTargets, snapshot, {
+      updateMode,
+      attendanceMonthKey: attendanceMonth,
+    });
+  }, [parsed, mode, sheetTargets, snapshot, updateMode, attendanceMonth]);
+
+  const activePlan = mode === 'auto' ? workbookPlan : singlePlan;
+
+  const hasAttendanceInActive = useMemo(() => {
+    if (mode === 'single') return target === 'attendance';
+    return Object.values(sheetTargets).includes('attendance');
+  }, [mode, target, sheetTargets]);
+
+  const filteredRows: ImportPreviewRow[] = useMemo(() => {
+    if (!activePlan) return [];
+    if (previewFilter === 'changes') {
+      const changes = activePlan.rows.filter((r) => r.action === 'new' || r.action === 'update');
+      return changes.length > 0 ? changes : activePlan.rows;
+    }
+    return activePlan.rows.filter((r) => r.action === previewFilter);
+  }, [activePlan, previewFilter]);
+
+  const totalActionable = activePlan ? activePlan.counts.newCount + activePlan.counts.updateCount : 0;
 
   const handleConfirm = async () => {
-    if (!plan) return;
-    const totalChanges = plan.counts.newCount + plan.counts.updateCount;
-    if (totalChanges === 0) {
-      showToast(t('No new or updated rows to import.', 'لا توجد صفوف جديدة أو محدثة للاستيراد.'), 'info');
+    if (!activePlan || totalActionable === 0) {
+      showToast(
+        t('Everything in this file is already up to date.', 'جميع البيانات في هذا الملف محدّثة بالفعل.'),
+        'info'
+      );
       return;
     }
     setBusy(true);
     try {
-      const sectionLabel = isAr ? targetMeta.labelAr : targetMeta.labelEn;
+      const sectionLabel =
+        mode === 'auto'
+          ? isAr
+            ? 'مزامنة ملف الإكسل'
+            : 'Excel sync'
+          : isAr
+            ? targetMeta.labelAr
+            : targetMeta.labelEn;
       const summary = isAr
-        ? `تم استيراد ${sectionLabel}: ${plan.counts.newCount} جديد، ${plan.counts.updateCount} محدث`
-        : `${sectionLabel} imported: ${plan.counts.newCount} added, ${plan.counts.updateCount} updated`;
-      await applyBulkImport(plan.nextData, summary);
+        ? `${sectionLabel}: ${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث`
+        : `${sectionLabel}: ${activePlan.counts.newCount} added, ${activePlan.counts.updateCount} updated`;
+      await applyBulkImport(activePlan.nextData, summary);
       setOpen(false);
     } finally {
       setBusy(false);
@@ -193,42 +252,93 @@ export function ExcelImportModal() {
     <Modal
       open={open}
       onClose={() => !busy && setOpen(false)}
-      title={t('Import Daily Updates from Excel / CSV', 'استيراد التحديثات اليومية من إكسل / CSV')}
+      title={t('Smart Excel / CSV Sync', 'مزامنة ذكية من ملف إكسل / CSV')}
       subtitle={t(
-        'Upload .xlsx, .xls, or .csv files, preview every row, then save offline & online in one click.',
-        'ارفع ملف .xlsx أو .xls أو .csv، راجع الصفوف قبل الحفظ، ثم احفظها محلياً وسحابياً بضغطة واحدة.'
+        'Upload your Excel file to check what is new, missing, or changed — then update the software automatically.',
+        'ارفع ملف الإكسل ليتم فحص السجلات الجديدة والناقصة والمعدّلة وتحديث البرنامج تلقائياً.'
       )}
       maxWidth="3xl"
     >
       <div className="space-y-4">
-        {/* Section & options */}
+        {/* Mode Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setMode('auto')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'auto' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              {t('All Matching Sheets (Auto)', 'جميع الأوراق المطابقة (تلقائي)')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('single')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                mode === 'single' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t('Single Section', 'قسم واحد')}
+            </button>
+          </div>
+
+          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {t('Existing data is never deleted', 'لا يتم حذف أي بيانات حالية')}
+          </span>
+        </div>
+
+        {/* Options Row */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <label className="block">
-            <span className="text-xs font-medium text-slate-700">{t('Target Section', 'القسم المستهدف')}</span>
+          {mode === 'single' && (
+            <label className="block">
+              <span className="text-xs font-medium text-slate-700">{t('Target Section', 'القسم المستهدف')}</span>
+              <select
+                value={target}
+                onChange={(e) => {
+                  const next = e.target.value as ExcelImportTarget;
+                  setTarget(next);
+                  if (parsed) setSheetName(findBestSheetForTarget(parsed.workbook, next));
+                }}
+                className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+              >
+                {TARGET_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {isAr ? opt.labelAr : opt.labelEn}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <label className={`block ${mode === 'auto' && !hasAttendanceInActive ? 'sm:col-span-2' : ''}`}>
+            <span className="text-xs font-medium text-slate-700">{t('When a record already exists', 'عند وجود السجل مسبقاً')}</span>
             <select
-              value={target}
-              onChange={(e) => setTarget(e.target.value as ExcelImportTarget)}
+              value={updateMode}
+              onChange={(e) => setUpdateMode(e.target.value as ImportUpdateMode)}
               className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
             >
-              {TARGET_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {isAr ? opt.labelAr : opt.labelEn}
-                </option>
-              ))}
+              <option value="update-and-fill">
+                {t(
+                  'Add new + update changed & fill missing fields (Recommended)',
+                  'إضافة الجديد + تحديث التغييرات وإكمال الحقول الناقصة (موصى به)'
+                )}
+              </option>
+              <option value="fill-missing">
+                {t(
+                  'Add new + fill missing/blank fields only',
+                  'إضافة الجديد + إكمال الحقول الفارغة فقط'
+                )}
+              </option>
+              <option value="new-only">
+                {t('Add new rows only (keep existing unchanged)', 'إضافة السجلات الجديدة فقط دون تعديل الحالي')}
+              </option>
             </select>
           </label>
 
-          {target === 'attendance' ? (
-            <label className="block">
-              <span className="text-xs font-medium text-slate-700">{t('Attendance Month', 'شهر الحضور')}</span>
-              <input
-                type="month"
-                value={attendanceMonth}
-                onChange={(e) => setAttendanceMonth(e.target.value)}
-                className="mt-1 w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
-              />
-            </label>
-          ) : parsed && parsed.sheetNames.length > 1 ? (
+          {mode === 'single' && parsed && parsed.sheetNames.length > 1 && (
             <label className="block">
               <span className="text-xs font-medium text-slate-700">{t('Excel Sheet / Tab', 'ورقة العمل')}</span>
               <select
@@ -243,38 +353,27 @@ export function ExcelImportModal() {
                 ))}
               </select>
             </label>
-          ) : (
-            <div className="flex items-end pb-1">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={updateExisting}
-                  onChange={(e) => setUpdateExisting(e.target.checked)}
-                  className="rounded border-slate-300"
-                />
-                <span>{t('Update existing matching rows (no duplicates)', 'تحديث السجلات المطابقة بدلاً من التكرار')}</span>
-              </label>
-            </div>
+          )}
+
+          {hasAttendanceInActive && (
+            <label className="block">
+              <span className="text-xs font-medium text-slate-700">{t('Attendance Month', 'شهر الحضور')}</span>
+              <input
+                type="month"
+                value={attendanceMonth}
+                onChange={(e) => setAttendanceMonth(e.target.value)}
+                className="mt-1 w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+              />
+            </label>
           )}
         </div>
 
-        {/* If multiple sheets shown on non-attendance, also show update toggle below */}
-        {target !== 'attendance' && parsed && parsed.sheetNames.length > 1 && (
-          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={updateExisting}
-              onChange={(e) => setUpdateExisting(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            <span>{t('Update existing matching rows (no duplicates)', 'تحديث السجلات المطابقة بدلاً من التكرار')}</span>
-          </label>
+        {/* Expected columns hint in single mode */}
+        {mode === 'single' && (
+          <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+            {isAr ? targetMeta.hintAr : targetMeta.hintEn}
+          </div>
         )}
-
-        {/* Hint */}
-        <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
-          {isAr ? targetMeta.hintAr : targetMeta.hintEn}
-        </div>
 
         {/* Dropzone / File Picker */}
         <div
@@ -284,7 +383,7 @@ export function ExcelImportModal() {
             void handleFile(e.dataTransfer.files?.[0]);
           }}
           onClick={() => fileRef.current?.click()}
-          className="border-2 border-dashed border-slate-300 hover:border-[#A17A28] hover:bg-amber-50/40 rounded-xl p-6 text-center cursor-pointer transition-colors"
+          className="border-2 border-dashed border-slate-300 hover:border-[#A17A28] hover:bg-amber-50/40 rounded-xl p-5 text-center cursor-pointer transition-colors"
         >
           <input
             ref={fileRef}
@@ -304,81 +403,179 @@ export function ExcelImportModal() {
           <div className="text-xs font-semibold text-slate-900 mt-2">
             {fileName
               ? fileName
-              : t('Click to choose or drag an Excel / CSV file here', 'اضغط لاختيار ملف إكسل / CSV أو اسحبه إلى هنا')}
+              : t('Click to choose or drag your Excel / CSV file here', 'اضغط لاختيار ملف إكسل / CSV أو اسحبه إلى هنا')}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {t('Supports .xlsx, .xls, and UTF-8 .csv (English & Arabic)', 'يدعم .xlsx و .xls و .csv بالعربية والإنجليزية')}
+            {t(
+              'Automatically skips title rows, reads Arabic & English headers, and ignores blank cells so existing data stays safe.',
+              'يتخطى صفوف العناوين تلقائياً، ويدعم العربية والإنجليزية، ولا يمسح البيانات الحالية بالخلايا الفارغة.'
+            )}
           </div>
         </div>
 
-        {/* Preview */}
-        {plan && (
+        {/* Auto-detected Sheet Mapping */}
+        {mode === 'auto' && workbookPlan && (
+          <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="bg-slate-50 px-3 py-2 text-[11px] font-semibold text-slate-700 border-b border-slate-200">
+              {t(
+                `Detected Sheets (${workbookPlan.sheets.length})`,
+                `الأوراق المكتشفة (${workbookPlan.sheets.length})`
+              )}
+            </div>
+            <div className="divide-y divide-slate-100 max-h-44 overflow-y-auto">
+              {workbookPlan.sheets.map((s) => (
+                <div key={s.sheetName} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="font-medium text-slate-900 truncate max-w-[180px]" title={s.sheetName}>
+                    {s.sheetName}
+                  </div>
+                  <select
+                    value={sheetTargets[s.sheetName] ?? 'ignore'}
+                    onChange={(e) =>
+                      setSheetTargets((prev) => ({
+                        ...prev,
+                        [s.sheetName]: e.target.value as ExcelImportTarget | 'ignore',
+                      }))
+                    }
+                    className="px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md"
+                  >
+                    <option value="ignore">{t('Ignore this sheet', 'تجاهل هذه الورقة')}</option>
+                    {TARGET_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {isAr ? opt.labelAr : opt.labelEn}
+                      </option>
+                    ))}
+                  </select>
+                  {s.target !== 'ignore' ? (
+                    <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                      <span className="text-emerald-700">+{s.counts.newCount}</span>
+                      <span className="text-amber-700">~{s.counts.updateCount}</span>
+                      <span className="text-slate-400">={s.counts.unchangedCount}</span>
+                      {s.counts.skipCount > 0 && <span className="text-rose-600">!{s.counts.skipCount}</span>}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-slate-400">{t('Ignored', 'متجاهلة')}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Diff Summary & Preview */}
+        {activePlan && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
               <span className="px-2.5 py-1 rounded bg-emerald-50 border border-emerald-200 text-emerald-800">
-                {t(`New: ${plan.counts.newCount}`, `جديد: ${plan.counts.newCount}`)}
+                {t(`New: ${activePlan.counts.newCount}`, `جديد: ${activePlan.counts.newCount}`)}
               </span>
               <span className="px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800">
-                {t(`Update: ${plan.counts.updateCount}`, `تحديث: ${plan.counts.updateCount}`)}
+                {t(`Updated: ${activePlan.counts.updateCount}`, `محدث: ${activePlan.counts.updateCount}`)}
               </span>
               <span className="px-2.5 py-1 rounded bg-slate-100 border border-slate-200 text-slate-600">
-                {t(`Skip: ${plan.counts.skipCount}`, `تخطي: ${plan.counts.skipCount}`)}
+                {t(`Up to date: ${activePlan.counts.unchangedCount}`, `محدّث مسبقاً: ${activePlan.counts.unchangedCount}`)}
               </span>
+              {activePlan.counts.skipCount > 0 && (
+                <span className="px-2.5 py-1 rounded bg-rose-50 border border-rose-200 text-rose-700">
+                  {t(`Skipped: ${activePlan.counts.skipCount}`, `تم التخطي: ${activePlan.counts.skipCount}`)}
+                </span>
+              )}
               <span className="text-[11px] text-slate-400 ms-auto">
-                {t(`Total rows: ${plan.rows.length}`, `إجمالي الصفوف: ${plan.rows.length}`)}
+                {t(`Checked: ${activePlan.rows.length} rows`, `تم فحص: ${activePlan.rows.length} صف`)}
               </span>
             </div>
 
-            <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-lg">
+            {/* Filter tabs */}
+            <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 pb-2">
+              {(
+                [
+                  { id: 'changes', labelEn: `Changes (${totalActionable})`, labelAr: `التغييرات (${totalActionable})` },
+                  { id: 'new', labelEn: `New (${activePlan.counts.newCount})`, labelAr: `جديد (${activePlan.counts.newCount})` },
+                  { id: 'update', labelEn: `Updated (${activePlan.counts.updateCount})`, labelAr: `محدث (${activePlan.counts.updateCount})` },
+                  {
+                    id: 'unchanged',
+                    labelEn: `Up to date (${activePlan.counts.unchangedCount})`,
+                    labelAr: `مطابق (${activePlan.counts.unchangedCount})`,
+                  },
+                  { id: 'skip', labelEn: `Skipped (${activePlan.counts.skipCount})`, labelAr: `متخطى (${activePlan.counts.skipCount})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPreviewFilter(tab.id)}
+                  className={`px-2.5 py-1 text-[11px] font-medium rounded-md cursor-pointer transition-colors ${
+                    previewFilter === tab.id
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {isAr ? tab.labelAr : tab.labelEn}
+                </button>
+              ))}
+            </div>
+
+            <div className="max-h-60 overflow-y-auto border border-slate-200 rounded-lg">
               <table className="w-full text-xs text-left">
                 <thead className="bg-slate-50 text-slate-500 border-b border-slate-200 sticky top-0">
                   <tr>
                     <th className="py-2 px-3 font-medium">#</th>
-                    <th className="py-2 px-3 font-medium">{t('Action', 'الإجراء')}</th>
+                    {mode === 'auto' && <th className="py-2 px-3 font-medium">{t('Section', 'القسم')}</th>}
+                    <th className="py-2 px-3 font-medium">{t('Action', 'الحالة')}</th>
                     <th className="py-2 px-3 font-medium">{t('Record', 'السجل')}</th>
-                    <th className="py-2 px-3 font-medium">{t('Details', 'التفاصيل')}</th>
+                    <th className="py-2 px-3 font-medium">{t('Changes / Details', 'التغييرات / التفاصيل')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {plan.rows.slice(0, 100).map((row, idx) => (
-                    <tr key={`${row.rowNum}-${idx}`}>
-                      <td className="py-1.5 px-3 font-mono text-slate-400">{row.rowNum}</td>
-                      <td className="py-1.5 px-3 font-medium">
-                        {row.action === 'new' && (
-                          <span className="text-emerald-700">{t('New', 'جديد')}</span>
+                  {filteredRows.slice(0, 120).map((row, idx) => {
+                    const secMeta = TARGET_MAP.get(row.target);
+                    return (
+                      <tr key={`${row.sheetName ?? ''}-${row.rowNum}-${idx}`}>
+                        <td className="py-1.5 px-3 font-mono text-slate-400">{row.rowNum}</td>
+                        {mode === 'auto' && (
+                          <td className="py-1.5 px-3 text-slate-600 whitespace-nowrap">
+                            {secMeta ? (isAr ? secMeta.labelAr : secMeta.labelEn) : row.target}
+                          </td>
                         )}
-                        {row.action === 'update' && (
-                          <span className="text-amber-700">{t('Update', 'تحديث')}</span>
-                        )}
-                        {row.action === 'skip' && (
-                          <span className="text-slate-400">{t('Skip', 'تخطي')}</span>
-                        )}
-                      </td>
-                      <td className="py-1.5 px-3 font-medium text-slate-900">{row.label}</td>
-                      <td className="py-1.5 px-3 text-slate-600">
-                        {row.action === 'skip' && row.reason ? (
-                          <span className="text-rose-600">{row.reason}</span>
-                        ) : (
-                          row.summary
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {plan.rows.length === 0 && (
+                        <td className="py-1.5 px-3 font-medium whitespace-nowrap">
+                          {row.action === 'new' && (
+                            <span className="text-emerald-700">{t('New', 'جديد')}</span>
+                          )}
+                          {row.action === 'update' && (
+                            <span className="text-amber-700">{t('Update', 'تحديث')}</span>
+                          )}
+                          {row.action === 'unchanged' && (
+                            <span className="text-slate-400">{t('Same', 'مطابق')}</span>
+                          )}
+                          {row.action === 'skip' && (
+                            <span className="text-rose-600">{t('Skip', 'تخطي')}</span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-3 font-medium text-slate-900">{row.label}</td>
+                        <td className="py-1.5 px-3 text-slate-600">
+                          {row.action === 'skip' && row.reason ? (
+                            <span className="text-rose-600">{row.reason}</span>
+                          ) : (
+                            row.summary
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredRows.length === 0 && (
                     <tr>
-                      <td colSpan={4} className="py-6 text-center text-slate-500">
-                        {t('No data rows found in this sheet.', 'لا توجد صفوف بيانات في هذه الورقة.')}
+                      <td colSpan={mode === 'auto' ? 5 : 4} className="py-6 text-center text-slate-500">
+                        {t('No matching rows in this filter.', 'لا توجد صفوف في هذا التصنيف.')}
                       </td>
                     </tr>
                   )}
                 </tbody>
               </table>
             </div>
-            {plan.rows.length > 100 && (
+            {filteredRows.length > 120 && (
               <div className="text-[11px] text-slate-500">
                 {t(
-                  `Showing first 100 of ${plan.rows.length} rows. All valid rows will be imported.`,
-                  `يتم عرض أول 100 من أصل ${plan.rows.length} صف. سيتم استيراد جميع الصفوف الصالحة.`
+                  `Showing first 120 of ${filteredRows.length} rows. All new and updated rows will be saved.`,
+                  `يتم عرض أول 120 من أصل ${filteredRows.length} صف. سيتم حفظ جميع السجلات الجديدة والمحدّثة.`
                 )}
               </div>
             )}
@@ -397,12 +594,23 @@ export function ExcelImportModal() {
           </button>
           <button
             type="button"
-            disabled={!plan || busy || plan.counts.newCount + plan.counts.updateCount === 0}
+            disabled={!activePlan || busy || totalActionable === 0}
             onClick={() => void handleConfirm()}
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
           >
-            {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : plan ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Upload className="w-3.5 h-3.5" />}
-            {t('Import & Save', 'استيراد وحفظ')}
+            {busy ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : activePlan ? (
+              <CheckCircle2 className="w-3.5 h-3.5" />
+            ) : (
+              <Upload className="w-3.5 h-3.5" />
+            )}
+            {activePlan && totalActionable > 0
+              ? t(
+                  `Sync & Save (${activePlan.counts.newCount} new, ${activePlan.counts.updateCount} updated)`,
+                  `مزامنة وحفظ (${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث)`
+                )
+              : t('Sync & Save', 'مزامنة وحفظ')}
           </button>
         </div>
       </div>
