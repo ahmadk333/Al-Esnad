@@ -2,17 +2,26 @@ name: Build & Release Windows EXE
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number to release (example: 1.0.1)'
+        description: 'Optional custom version number (leave blank to auto-bump)'
         required: false
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-windows-release
+  cancel-in-progress: true
 
 jobs:
   build-windows:
@@ -30,29 +39,62 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           OWNER="${GITHUB_REPOSITORY%/*}"
           REPO="${GITHUB_REPOSITORY#*/}"
           echo "OWNER=$OWNER" >> "$GITHUB_ENV"
           echo "REPO=$REPO" >> "$GITHUB_ENV"
 
-          RAW_VER=""
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            RAW_VER="${GITHUB_REF#refs/tags/v}"
-          elif [[ -n "$INPUT_VERSION" ]]; then
-            RAW_VER="${INPUT_VERSION#v}"
-          fi
+          # Fetch existing remote tags so patch versions auto-increment cleanly on every push
+          EXISTING_TAGS=$(git ls-remote --tags --refs origin | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
 
-          if [[ -n "$RAW_VER" ]]; then
-            node -e "
-              const fs = require('fs');
-              const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-              pkg.version = process.argv[1];
-              fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
-            " "$RAW_VER"
-          fi
+          APP_VERSION=$(EXISTING_TAGS="$EXISTING_TAGS" node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const ref = process.env.GITHUB_REF || '';
+            const inputVer = (process.env.INPUT_VERSION || '').trim().replace(/^v/, '');
+            const parse = (v) => v.replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
+            const cmp = (a, b) => {
+              const pa = parse(a), pb = parse(b);
+              for (let i = 0; i < 3; i++) {
+                if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+              }
+              return 0;
+            };
+            const isSemver = (v) => /^\d+\.\d+\.\d+$/.test(v);
 
-          APP_VERSION=$(node -p "require('./package.json').version")
+            let nextVer = '';
+            if (ref.startsWith('refs/tags/v') && isSemver(ref.slice('refs/tags/v'.length))) {
+              nextVer = ref.slice('refs/tags/v'.length);
+            } else if (inputVer && isSemver(inputVer)) {
+              nextVer = inputVer;
+            } else {
+              const pkgVer = isSemver(pkg.version) ? pkg.version : '1.0.0';
+              const tags = (process.env.EXISTING_TAGS || '')
+                .split(/\r?\n/)
+                .map((t) => t.trim().replace(/^v/, ''))
+                .filter(isSemver);
+              if (tags.length === 0) {
+                nextVer = pkgVer;
+              } else {
+                tags.sort(cmp);
+                const latestTag = tags[tags.length - 1];
+                if (cmp(pkgVer, latestTag) > 0) {
+                  nextVer = pkgVer;
+                } else {
+                  const [maj, min, pat] = parse(latestTag);
+                  nextVer = maj + '.' + min + '.' + (pat + 1);
+                }
+              }
+            }
+
+            pkg.version = nextVer;
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+            process.stdout.write(nextVer);
+          ")
+
+          echo "Resolved release version: $APP_VERSION"
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
 
           node -e "
