@@ -17,6 +17,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { NavSection } from '../types/domain';
 import { formatSAR } from '../utils/formatters';
+import { trDriverStatus } from '../utils/i18n';
 
 interface SearchResult {
   id: string;
@@ -111,7 +112,7 @@ export function GlobalSearch({ onNavigate }: GlobalSearchProps) {
           section: 'drivers',
           category: t('Driver', 'سائق'),
           title: isAr && d.nameAr ? `${d.nameAr} (${d.nameEn})` : d.nameEn,
-          subtitle: `${d.plateNo || t('No plate', 'بدون لوحة')} · ${t('Iqama', 'الإقامة')} ${d.iqamaNo || '—'} · ${d.status === 'Current' ? t('Current', 'حالي') : t('Left', 'مغادر')}`,
+          subtitle: `${d.plateNo || t('No plate', 'بدون لوحة')} · ${t('Iqama', 'الإقامة')} ${d.iqamaNo || '—'} · ${trDriverStatus(d.status, isAr)}`,
         });
       }
     }

@@ -59,6 +59,7 @@ export function trDriverStatus(status: string, isAr: boolean): string {
   if (!isAr) return status;
   if (status === 'Current') return 'حالي';
   if (status === 'Left') return 'مغادر';
+  if (status === 'Fired') return 'مفصول';
   return status;
 }
 

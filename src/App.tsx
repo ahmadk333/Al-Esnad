@@ -33,6 +33,7 @@ import { DriverPenaltiesView } from './components/DriverPenaltiesView';
 import { DriversView } from './components/DriversView';
 import { EmployeesView } from './components/EmployeesView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { ExcelImportModal } from './components/ExcelImportModal';
 import { FinanceView } from './components/FinanceView';
 import { FleetIssuesView } from './components/FleetIssuesView';
 import { GlobalSearch } from './components/GlobalSearch';
@@ -413,6 +414,9 @@ function Shell() {
         title={activeNavLabel}
         onClose={() => setPrintPreviewOpen(false)}
       />
+
+      {/* Excel / CSV Daily Import Modal */}
+      <ExcelImportModal />
 
       {/* Toast notification */}
       {toastNode}

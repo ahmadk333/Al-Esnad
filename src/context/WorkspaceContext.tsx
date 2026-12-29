@@ -60,6 +60,7 @@ import type {
   Voucher,
 } from '../types/domain';
 import { DEFAULT_COMPANY_SETTINGS, isSafeLogoUrl } from '../utils/branding';
+import type { WorkspaceSnapshotData } from '../utils/excelImport';
 
 const STORAGE_KEY = 'al-esnad-offline-v1';
 
@@ -176,6 +177,7 @@ interface WorkspaceContextValue {
 
   exportBackupJson: () => void;
   importBackupJson: (jsonText: string) => boolean;
+  applyBulkImport: (nextData: Partial<WorkspaceSnapshotData>, summary: string) => Promise<void>;
   resetToSeedDefaults: () => void;
 }
 
@@ -1058,6 +1060,100 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [showToast]
   );
 
+  const applyBulkImport = useCallback(
+    async (nextData: Partial<WorkspaceSnapshotData>, summary: string) => {
+      const mergedDrivers = nextData.drivers ?? drivers;
+      const mergedTrips = nextData.trips ?? trips;
+      const mergedEmployees = nextData.employees ?? employees;
+      const mergedAttendance = nextData.attendance ?? attendance;
+      const mergedVouchers = nextData.vouchers ?? vouchers;
+      const mergedDriverPenalties = nextData.driverPenalties ?? driverPenalties;
+      const mergedCarPenalties = nextData.carPenalties ?? carPenalties;
+      const mergedFleetIssues = nextData.fleetIssues ?? fleetIssues;
+      const mergedCustomerCars = nextData.customerCars ?? customerCars;
+
+      if (nextData.drivers) setDrivers(mergedDrivers);
+      if (nextData.trips) setTrips(mergedTrips);
+      if (nextData.employees) setEmployees(mergedEmployees);
+      if (nextData.attendance) setAttendance(mergedAttendance);
+      if (nextData.vouchers) setVouchers(mergedVouchers);
+      if (nextData.driverPenalties) setDriverPenalties(mergedDriverPenalties);
+      if (nextData.carPenalties) setCarPenalties(mergedCarPenalties);
+      if (nextData.fleetIssues) setFleetIssues(mergedFleetIssues);
+      if (nextData.customerCars) setCustomerCars(mergedCustomerCars);
+
+      saveLocalSnapshot({
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        drivers: mergedDrivers,
+        trips: mergedTrips,
+        employees: mergedEmployees,
+        attendance: mergedAttendance,
+        vouchers: mergedVouchers,
+        driverPenalties: mergedDriverPenalties,
+        carPenalties: mergedCarPenalties,
+        fleetIssues: mergedFleetIssues,
+        customerCars: mergedCustomerCars,
+        quotations,
+        invoices,
+        settings,
+      });
+
+      if (user && user.emailVerified && navigator.onLine) {
+        setSyncing(true);
+        setSyncMessage('Syncing imported Excel data...');
+        try {
+          const wsId = resolveWorkspaceId(user);
+          await importSeedToFirestore(
+            wsId,
+            user.uid,
+            {
+              drivers: mergedDrivers,
+              trips: mergedTrips,
+              employees: mergedEmployees,
+              attendance: mergedAttendance,
+              vouchers: mergedVouchers,
+              driverPenalties: mergedDriverPenalties,
+              carPenalties: mergedCarPenalties,
+              fleetIssues: mergedFleetIssues,
+              customerCars: mergedCustomerCars,
+              quotations,
+              invoices,
+              settings,
+            },
+            (label) => setSyncMessage(`Syncing ${label}...`)
+          );
+          setCloudSynced(true);
+          showToast(`${summary} — saved offline & online.`);
+        } catch (err) {
+          console.error('Excel import cloud sync failed:', err);
+          showToast(`${summary} — saved offline. Click Save when online to sync.`, 'info');
+        } finally {
+          setSyncing(false);
+          setSyncMessage('');
+        }
+      } else {
+        showToast(`${summary} — saved offline on this device.`);
+      }
+    },
+    [
+      user,
+      drivers,
+      trips,
+      employees,
+      attendance,
+      vouchers,
+      driverPenalties,
+      carPenalties,
+      fleetIssues,
+      customerCars,
+      quotations,
+      invoices,
+      settings,
+      showToast,
+    ]
+  );
+
   const resetToSeedDefaults = useCallback(() => {
     setDrivers(SEED_DRIVERS);
     setTrips(SEED_TRIPS);
@@ -1136,6 +1232,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       saveSettings,
       exportBackupJson,
       importBackupJson,
+      applyBulkImport,
       resetToSeedDefaults,
     }),
     [
@@ -1200,6 +1297,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       saveSettings,
       exportBackupJson,
       importBackupJson,
+      applyBulkImport,
       resetToSeedDefaults,
     ]
   );

@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Download, Edit2, Plus, Printer, Search, Trash2 } from 'lucide-react';
+import { Check, Download, Edit2, Plus, Printer, Search, Trash2, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { CustomerCar, CustomerCarStatus } from '../types/domain';
+import { openExcelImport } from '../utils/excelImportEvent';
 import { daysBetween, exportToCsv, formatDateDisplay, makeSafeId } from '../utils/formatters';
 import { trCity, trCustomerCarStatus } from '../utils/i18n';
 import { openPrintPreview } from '../utils/printPreview';
@@ -124,7 +125,7 @@ export function CustomerCarsView() {
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0 no-print">
+        <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
           <button
             type="button"
             onClick={openPrintPreview}
@@ -132,6 +133,14 @@ export function CustomerCarsView() {
           >
             <Printer className="w-3.5 h-3.5" />
             {t('Print', 'طباعة')}
+          </button>
+          <button
+            type="button"
+            onClick={() => openExcelImport('customer-cars')}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('Import Excel', 'استيراد إكسل')}
           </button>
           <button
             type="button"

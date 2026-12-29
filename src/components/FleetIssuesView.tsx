@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { Check, Download, Plus, Printer, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, Download, Plus, Printer, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { FleetIssue } from '../types/domain';
+import { openExcelImport } from '../utils/excelImportEvent';
 import { exportToCsv, formatDateDisplay, formatSARInt, makeSafeId } from '../utils/formatters';
 import { trCarType, trCurrency, trIssueStatus, trIssueText } from '../utils/i18n';
 import { openPrintPreview } from '../utils/printPreview';
@@ -55,7 +56,7 @@ export function FleetIssuesView() {
               : `Client downtime tracking (DAYIM & others) · ${openCount} open issues`}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0 no-print">
+        <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
           <button
             type="button"
             onClick={openPrintPreview}
@@ -63,6 +64,14 @@ export function FleetIssuesView() {
           >
             <Printer className="w-3.5 h-3.5" />
             {t('Print', 'طباعة')}
+          </button>
+          <button
+            type="button"
+            onClick={() => openExcelImport('fleet-issues')}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('Import Excel', 'استيراد إكسل')}
           </button>
           <button
             type="button"

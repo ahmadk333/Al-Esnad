@@ -31,6 +31,7 @@ import {
   resolveLogoUrl,
   SIDEBAR_PRESETS,
 } from '../utils/branding';
+import { openExcelImport } from '../utils/excelImportEvent';
 import { BrandLogo } from './BrandLogo';
 import { PWAInstallButton } from './PWAInstallButton';
 
@@ -796,6 +797,15 @@ export function SettingsView() {
           >
             <Upload className="w-3.5 h-3.5" />
             {t('Restore Backup (.json)', 'استعادة نسخة احتياطية (.json)')}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openExcelImport()}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg cursor-pointer"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('Import Excel / CSV', 'استيراد من إكسل / CSV')}
           </button>
 
           {!confirmReset ? (

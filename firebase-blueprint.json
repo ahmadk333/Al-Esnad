@@ -32,7 +32,7 @@
         "branch": { "type": "string", "maxLength": 48 },
         "joiningDate": { "type": "string", "maxLength": 24 },
         "leftDate": { "type": "string", "maxLength": 24 },
-        "status": { "type": "string", "enum": ["Current", "Left"] },
+        "status": { "type": "string", "enum": ["Current", "Left", "Fired"] },
         "notes": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

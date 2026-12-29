@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, ArrowRight, Download, Plus, Printer, Trash2 } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Download, Plus, Printer, Trash2, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
+import { openExcelImport } from '../utils/excelImportEvent';
 import { openPrintPreview } from '../utils/printPreview';
 import type { DriverPenalty, DriverPenaltyStatus } from '../types/domain';
 import { exportToCsv, formatDateDisplay, formatSARInt, makeSafeId } from '../utils/formatters';
@@ -131,6 +132,14 @@ export function DriverPenaltiesView() {
           </button>
           <button
             type="button"
+            onClick={() => openExcelImport('driver-penalties')}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 cursor-pointer whitespace-nowrap no-print"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('Import Excel', 'استيراد إكسل')}
+          </button>
+          <button
+            type="button"
             onClick={handleExport}
             className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap no-print"
           >
@@ -209,7 +218,15 @@ export function DriverPenaltiesView() {
                       {row.driver.carType ? trCarType(row.driver.carType, isAr) : '—'} · <span className="font-mono">{row.driver.plateNo || '—'}</span>
                     </td>
                     <td className="py-2.5 px-4 text-xs">
-                      <span className={row.driver.status === 'Current' ? 'text-emerald-700' : 'text-red-700'}>
+                      <span
+                        className={
+                          row.driver.status === 'Current'
+                            ? 'text-emerald-700'
+                            : row.driver.status === 'Left'
+                              ? 'text-amber-700'
+                              : 'text-red-700 font-medium'
+                        }
+                      >
                         {trDriverStatus(row.driver.status, isAr)}
                         {row.driver.leftDate ? ` (${formatDateDisplay(row.driver.leftDate)})` : ''}
                       </span>
@@ -243,7 +260,20 @@ export function DriverPenaltiesView() {
             <span>{t('Iqama', 'الإقامة')}: <strong className="font-mono text-slate-900">{selected.driver.iqamaNo}</strong></span>
             <span>{t('Mobile', 'الجوال')}: <strong className="font-mono text-slate-900">{selected.driver.mobile || t('Missing', 'غير مسجل')}</strong></span>
             <span>{t('Vehicle', 'المركبة')}: <strong className="text-slate-900">{selected.driver.carType ? trCarType(selected.driver.carType, isAr) : '—'} · {selected.driver.plateNo || '—'}</strong></span>
-            <span>{t('Status', 'الحالة')}: <strong className={selected.driver.status === 'Current' ? 'text-emerald-700' : 'text-red-700'}>{trDriverStatus(selected.driver.status, isAr)}</strong></span>
+            <span>
+              {t('Status', 'الحالة')}:{' '}
+              <strong
+                className={
+                  selected.driver.status === 'Current'
+                    ? 'text-emerald-700'
+                    : selected.driver.status === 'Left'
+                      ? 'text-amber-700'
+                      : 'text-red-700'
+                }
+              >
+                {trDriverStatus(selected.driver.status, isAr)}
+              </strong>
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm text-left">

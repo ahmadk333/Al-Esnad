@@ -93,7 +93,7 @@ service cloud.firestore {
         isReqStr(data, 'branch', 1, 48) &&
         isOptStr(data, 'joiningDate', 24) &&
         isOptStr(data, 'leftDate', 24) &&
-        (data.status == 'Current' || data.status == 'Left') &&
+        (data.status == 'Current' || data.status == 'Left' || data.status == 'Fired') &&
         isOptStr(data, 'notes', 500) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;

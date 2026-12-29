@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Edit2, Plus, Printer, Search, Trash2 } from 'lucide-react';
+import { Download, Edit2, Plus, Printer, Search, Trash2, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import type { Driver, DriverStatus } from '../types/domain';
+import { openExcelImport } from '../utils/excelImportEvent';
 import { exportToCsv, formatDateDisplay, makeSafeId } from '../utils/formatters';
 import { trBranch, trCarType, trDriverStatus } from '../utils/i18n';
 import { openPrintPreview } from '../utils/printPreview';
@@ -11,7 +12,7 @@ import { Modal } from './Modal';
 export function DriversView() {
   const { drivers, trips, saveDriver, deleteDriver } = useWorkspace();
   const { isAr, t } = useLanguage();
-  const [statusTab, setStatusTab] = useState<'Current' | 'Left' | 'All'>('Current');
+  const [statusTab, setStatusTab] = useState<'Current' | 'Left' | 'Fired' | 'All'>('Current');
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<Driver | null>(null);
   const [isNew, setIsNew] = useState(false);
@@ -47,6 +48,7 @@ export function DriversView() {
 
   const currentCount = drivers.filter((d) => d.status === 'Current').length;
   const leftCount = drivers.filter((d) => d.status === 'Left').length;
+  const firedCount = drivers.filter((d) => d.status === 'Fired').length;
 
   const openAdd = () => {
     setIsNew(true);
@@ -109,15 +111,15 @@ export function DriversView() {
           <h1 className="text-xl font-semibold text-slate-900">{t('Drivers & Fleet', 'السائقون والأسطول')}</h1>
           <p className="text-sm text-slate-500 mt-1">
             {isAr ? (
-              `${currentCount} حالي · ${leftCount} مغادر · إجمالي الرحلات متزامن مباشرة من سجل الرحلات`
+              `${currentCount} حالي · ${leftCount} مغادر · ${firedCount} مفصول · إجمالي الرحلات متزامن مباشرة من سجل الرحلات`
             ) : (
               <>
-                <span className="font-arabic">بيانات السائقين</span> · {currentCount} current · {leftCount} left · Live trip totals synced from Trips Log
+                <span className="font-arabic">بيانات السائقين</span> · {currentCount} current · {leftCount} left · {firedCount} fired · Live trip totals synced from Trips Log
               </>
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={openPrintPreview}
@@ -125,6 +127,14 @@ export function DriversView() {
           >
             <Printer className="w-3.5 h-3.5" />
             {t('Print', 'طباعة')}
+          </button>
+          <button
+            type="button"
+            onClick={() => openExcelImport('drivers')}
+            className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            {t('Import Excel', 'استيراد إكسل')}
           </button>
           <button
             type="button"
@@ -147,8 +157,8 @@ export function DriversView() {
 
       {/* Filters toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
-        <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
-          {(['Current', 'Left', 'All'] as const).map((tab) => (
+        <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+          {(['Current', 'Left', 'Fired', 'All'] as const).map((tab) => (
             <button
               key={tab}
               type="button"
@@ -161,7 +171,9 @@ export function DriversView() {
                 ? `${t('Current', 'حالي')} (${currentCount})`
                 : tab === 'Left'
                   ? `${t('Left', 'مغادر')} (${leftCount})`
-                  : `${t('All', 'الكل')} (${drivers.length})`}
+                  : tab === 'Fired'
+                    ? `${t('Fired', 'مفصول')} (${firedCount})`
+                    : `${t('All', 'الكل')} (${drivers.length})`}
             </button>
           ))}
         </div>
@@ -237,8 +249,8 @@ export function DriversView() {
                     <td className="py-2.5 px-4 font-mono text-xs text-slate-500">
                       <div>{formatDateDisplay(d.joiningDate)}</div>
                       {d.leftDate && (
-                        <div className="text-red-700">
-                          {t('Left', 'غادر')} {formatDateDisplay(d.leftDate)}
+                        <div className={d.status === 'Fired' ? 'text-red-700 font-medium' : 'text-amber-700'}>
+                          {d.status === 'Fired' ? t('Fired', 'فصل') : t('Left', 'غادر')} {formatDateDisplay(d.leftDate)}
                         </div>
                       )}
                     </td>
@@ -251,7 +263,15 @@ export function DriversView() {
                       )}
                     </td>
                     <td className="py-2.5 px-4 text-xs font-medium">
-                      <span className={d.status === 'Current' ? 'text-emerald-700' : 'text-red-700'}>
+                      <span
+                        className={
+                          d.status === 'Current'
+                            ? 'text-emerald-700'
+                            : d.status === 'Left'
+                              ? 'text-amber-700'
+                              : 'inline-flex items-center px-2 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 font-semibold'
+                        }
+                      >
                         {trDriverStatus(d.status, isAr)}
                       </span>
                     </td>
@@ -396,11 +416,16 @@ export function DriversView() {
                 >
                   <option value="Current">{trDriverStatus('Current', isAr)}</option>
                   <option value="Left">{trDriverStatus('Left', isAr)}</option>
+                  <option value="Fired">{trDriverStatus('Fired', isAr)}</option>
                 </select>
               </label>
-              {editing.status === 'Left' && (
+              {(editing.status === 'Left' || editing.status === 'Fired') && (
                 <label className="block sm:col-span-2">
-                  <span className="text-xs font-medium text-slate-700">{t('Left Date', 'تاريخ المغادرة')}</span>
+                  <span className="text-xs font-medium text-slate-700">
+                    {editing.status === 'Fired'
+                      ? t('Fired / Termination Date', 'تاريخ الفصل')
+                      : t('Left Date', 'تاريخ المغادرة')}
+                  </span>
                   <input
                     type="date"
                     value={editing.leftDate ?? ''}

@@ -1,4 +1,4 @@
-export type DriverStatus = 'Current' | 'Left';
+export type DriverStatus = 'Current' | 'Left' | 'Fired';
 export type TripStatus = 'Scheduled' | 'In Transit' | 'Completed' | 'Cancelled';
 export type PaymentMethod = 'Cash' | 'Bank Transfer' | 'Cheque';
 export type VoucherSource = 'Exchange Order' | 'Monthly Cash';
