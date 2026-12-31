@@ -1,5 +1,13 @@
 export interface DesktopUpdatePayload {
-  status: 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error' | 'unconfigured';
+  status:
+    | 'checking'
+    | 'available'
+    | 'not-available'
+    | 'downloading'
+    | 'downloaded'
+    | 'installing'
+    | 'error'
+    | 'unconfigured';
   version?: string;
   currentVersion?: string;
   percent?: number;
@@ -11,8 +19,10 @@ export interface AlEsnadDesktopBridge {
   isDesktopApp: true;
   platform: string;
   getAppVersion?: () => Promise<string>;
+  shouldRestoreSession?: () => Promise<boolean>;
   checkForUpdates?: () => Promise<void>;
   downloadUpdate?: () => Promise<void>;
+  downloadAndInstallUpdate?: () => Promise<void>;
   installUpdate?: () => Promise<void>;
   savePdf?: (options?: {
     title?: string;

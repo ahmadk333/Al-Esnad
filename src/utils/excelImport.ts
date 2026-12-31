@@ -73,6 +73,9 @@ export interface ImportPlan {
   rows: ImportPreviewRow[];
   counts: ImportCounts;
   nextData: Partial<WorkspaceSnapshotData>;
+  headerRowNum: number;
+  headers: string[];
+  maxHeaderScan: number;
 }
 
 export interface SheetSyncResult {
@@ -80,6 +83,9 @@ export interface SheetSyncResult {
   target: ExcelImportTarget | 'ignore';
   rows: ImportPreviewRow[];
   counts: ImportCounts;
+  headerRowNum: number;
+  headers: string[];
+  maxHeaderScan: number;
 }
 
 export interface WorkbookSyncPlan {
@@ -90,9 +96,16 @@ export interface WorkbookSyncPlan {
   changedTargets: ExcelImportTarget[];
 }
 
+export interface SheetColumnOverride {
+  headerRow?: number; // 1-based Excel row number; undefined = auto-detect
+  plateColumn?: string; // explicit Excel column header name for plateNo
+  nameColumn?: string; // explicit Excel column header name for driver/employee name
+}
+
 export interface ImportOptions {
   updateMode: ImportUpdateMode;
   attendanceMonthKey: string;
+  sheetOverrides?: Record<string, SheetColumnOverride>;
 }
 
 export async function readExcelFile(file: File): Promise<ParsedWorkbook> {
@@ -108,6 +121,9 @@ function normKey(key: string): string {
   return key
     .toLowerCase()
     .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
     .replace(/[^a-z0-9\u0600-\u06FF]+/g, '')
     .trim();
 }
@@ -118,7 +134,46 @@ function normStr(val: unknown): string {
 }
 
 function normCompare(val: string | undefined): string {
-  return (val ?? '').toLowerCase().replace(/\s+/g, '').trim();
+  return (val ?? '')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+function normPlate(val: string | undefined): string {
+  return (val ?? '').toLowerCase().replace(/[\s\-–—_\/\\.]+/g, '').trim();
+}
+
+const SAUDI_PLATE_RE = /^(?:[a-z]{2,4}[\s\-–—_]*\d{1,4}|\d{1,4}[\s\-–—_]*[a-z]{2,4}|[\u0621-\u064A\s]{2,6}[\s\-–—_]*\d{1,4}|\d{1,4}[\s\-–—_]*[\u0621-\u064A\s]{2,6})$/i;
+
+function isLikelyPlateValue(val: unknown): boolean {
+  const s = normStr(val);
+  if (!s || s.length < 4 || s.length > 16) return false;
+  return SAUDI_PLATE_RE.test(s);
+}
+
+function isSummaryRow(data: Record<string, unknown>): boolean {
+  const firstVals = Object.values(data)
+    .map(normStr)
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((v) => v.toLowerCase());
+  return firstVals.some(
+    (v) =>
+      v === 'total' ||
+      v === 'grand total' ||
+      v === 'subtotal' ||
+      v === 'count' ||
+      v === 'summary' ||
+      v === 'الاجمالي' ||
+      v === 'الإجمالي' ||
+      v === 'المجموع' ||
+      v.startsWith('total ') ||
+      v.startsWith('grand total')
+  );
 }
 
 function isEmptyCell(val: unknown): boolean {
@@ -157,24 +212,56 @@ function parseDateIso(val: unknown): string {
   return s.slice(0, 24);
 }
 
-function buildRowMap(raw: Record<string, unknown>): Map<string, unknown> {
-  const m = new Map<string, unknown>();
-  for (const [k, v] of Object.entries(raw)) {
-    const nk = normKey(k);
-    if (!nk) continue;
-    if (!m.has(nk) || isEmptyCell(m.get(nk))) {
-      m.set(nk, v);
-    }
-  }
-  return m;
+interface RowLookup {
+  exact: Map<string, unknown>;
+  tokens: Map<string, unknown>;
+  raw: Record<string, unknown>;
 }
 
-function pickRaw(rowMap: Map<string, unknown>, aliases: string[]): { found: boolean; value: unknown } {
+function buildRowMap(raw: Record<string, unknown>): RowLookup {
+  const exact = new Map<string, unknown>();
+  const tokens = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(raw)) {
+    const nk = normKey(k);
+    if (nk && (!exact.has(nk) || isEmptyCell(exact.get(nk)))) {
+      exact.set(nk, v);
+    }
+    // Also index bilingual/composite headers split on /, |, newline, (, ), :, -
+    const parts = k.split(/[\/|\n\r():–—]+/).map(normKey).filter((p) => p.length >= 2);
+    for (const p of parts) {
+      if (!tokens.has(p) || isEmptyCell(tokens.get(p))) {
+        tokens.set(p, v);
+      }
+    }
+  }
+  return { exact, tokens, raw };
+}
+
+function pickRaw(rowMap: RowLookup, aliases: string[], explicitHeader?: string): { found: boolean; value: unknown } {
+  if (explicitHeader && Object.prototype.hasOwnProperty.call(rowMap.raw, explicitHeader)) {
+    const val = rowMap.raw[explicitHeader];
+    if (!isEmptyCell(val)) return { found: true, value: val };
+  }
   for (const alias of aliases) {
     const key = normKey(alias);
-    if (rowMap.has(key)) {
-      const val = rowMap.get(key);
-      if (!isEmptyCell(val)) {
+    if (key && rowMap.exact.has(key)) {
+      const val = rowMap.exact.get(key);
+      if (!isEmptyCell(val)) return { found: true, value: val };
+    }
+  }
+  for (const alias of aliases) {
+    const key = normKey(alias);
+    if (key && rowMap.tokens.has(key)) {
+      const val = rowMap.tokens.get(key);
+      if (!isEmptyCell(val)) return { found: true, value: val };
+    }
+  }
+  // Substring fallback for descriptive headers (e.g. "Car Plate Number (KSA)")
+  for (const alias of aliases) {
+    const key = normKey(alias);
+    if (key.length < 4) continue;
+    for (const [hk, val] of rowMap.exact.entries()) {
+      if (!isEmptyCell(val) && hk.includes(key)) {
         return { found: true, value: val };
       }
     }
@@ -182,20 +269,42 @@ function pickRaw(rowMap: Map<string, unknown>, aliases: string[]): { found: bool
   return { found: false, value: '' };
 }
 
-function pickStr(rowMap: Map<string, unknown>, aliases: string[]): string {
-  const res = pickRaw(rowMap, aliases);
+function pickStr(rowMap: RowLookup, aliases: string[], explicitHeader?: string): string {
+  const res = pickRaw(rowMap, aliases, explicitHeader);
   return res.found ? normStr(res.value) : '';
 }
 
-function pickDate(rowMap: Map<string, unknown>, aliases: string[]): string {
+function pickDate(rowMap: RowLookup, aliases: string[]): string {
   const res = pickRaw(rowMap, aliases);
   return res.found ? parseDateIso(res.value) : '';
 }
 
-function pickNum(rowMap: Map<string, unknown>, aliases: string[]): number | null {
+function pickNum(rowMap: RowLookup, aliases: string[]): number | null {
   const res = pickRaw(rowMap, aliases);
   return res.found ? parseNumStrict(res.value) : null;
 }
+
+const PLATE_ALIASES = [
+  'Plate No', 'Plate', 'Plate Number', 'Plate Num', 'Plate #', 'PlateNo', 'Plate_No',
+  'Car Plate', 'Car Plate No', 'Car Plate Number', 'Vehicle Plate', 'Vehicle Plate No',
+  'License Plate', 'Licence Plate', 'Plate/No', 'Reg No', 'Registration No', 'Registration',
+  'Car No', 'Car #', 'Vehicle No', 'Truck No', 'Chassis No', 'Chassis', 'VIN',
+  'رقم اللوحة', 'رقم لوحة السيارة', 'لوحة السيارة', 'لوحة المركبة', 'لوحة', 'اللوحة', 'رقم السيارة',
+];
+
+const MAKE_ALIASES = [
+  'Make', 'Model', 'Car', 'Car Name', 'Car Make', 'Car Model', 'Brand',
+  'Vehicle', 'Vehicle Name', 'Make / Model', 'Make/Model', 'Model / Make',
+  'الشركة المصنعة', 'الماركة', 'اسم السيارة', 'السيارة', 'الموديل', 'النوع',
+];
+
+const DRIVER_NAME_ALIASES = [
+  'Driver Name', 'Driver', 'Name', 'Name En', 'Full Name', 'اسم السائق', 'السائق', 'الاسم',
+];
+
+const EMPLOYEE_NAME_ALIASES = [
+  'Employee Name', 'Employee', 'Staff Name', 'Name', 'Name En', 'Full Name', 'اسم الموظف', 'الموظف', 'الاسم',
+];
 
 function parseDriverStatus(val: unknown): DriverStatus | null {
   const s = normStr(val).toLowerCase();
@@ -288,14 +397,15 @@ function parseAttendanceCode(val: unknown): AttendanceCode {
 
 const KNOWN_HEADER_KEYS = new Set(
   [
-    'Driver Name', 'Name', 'Name En', 'Driver', 'اسم السائق', 'الاسم', 'Arabic Name', 'Name Ar', 'الاسم بالعربية',
+    ...DRIVER_NAME_ALIASES, ...EMPLOYEE_NAME_ALIASES, ...PLATE_ALIASES, ...MAKE_ALIASES,
+    'Arabic Name', 'Name Ar', 'الاسم بالعربية',
     'Iqama No', 'Iqama', 'ID No', 'رقم الإقامة', 'الإقامة', 'Mobile', 'Phone', 'Mobile No', 'رقم الجوال', 'الجوال',
-    'Car Type', 'Vehicle Type', 'Vehicle', 'نوع المركبة', 'Plate No', 'Plate', 'رقم اللوحة', 'اللوحة',
+    'Car Type', 'Vehicle Type', 'Type', 'نوع المركبة', 'النوع',
     'Branch', 'City', 'الفرع', 'المدينة', 'Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق',
     'Left Date', 'Fired Date', 'Exit Date', 'تاريخ المغادرة', 'تاريخ الفصل', 'Status', 'الحالة',
     'Trip No', 'Trip #', 'رقم الرحلة', 'Departure Date', 'Departure', 'Delivery Date', 'Delivery',
     'Origin', 'From', 'من', 'Destination', 'To', 'إلى', 'الى', 'Cargo', 'Load', 'الحمولة',
-    'Employee Name', 'Employee', 'اسم الموظف', 'الموظف', 'Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي',
+    'Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي',
     'Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي', 'Allowances', 'Allowance', 'البدلات', 'Deductions', 'Deduction', 'الخصومات',
     'Voucher No', 'Voucher #', 'رقم السند', 'رقم الأمر', 'Paid To', 'Beneficiary', 'Payee', 'المستفيد',
     'Description', 'Details', 'Reason', 'البيان', 'الوصف', 'Invoice No', 'Invoice', 'رقم الفاتورة',
@@ -303,61 +413,145 @@ const KNOWN_HEADER_KEYS = new Set(
     'Penalty Type', 'نوع المخالفة', 'Violation No', 'Violation #', 'Ticket No', 'رقم المخالفة', 'Fine', 'الغرامة',
     'Mark', 'العلامة', 'Batch Date', 'Report Date', 'تاريخ الكشف', 'Time', 'الوقت',
     'Issue', 'Problem', 'العطل', 'المشكلة', 'Company', 'Client', 'Customer', 'الشركة', 'العميل',
-    'Penalty Amount', 'Make', 'Model', 'Car', 'Brand', 'الماركة', 'List Date', 'تاريخ القائمة',
+    'Penalty Amount', 'List Date', 'تاريخ القائمة',
     'Date Received', 'Received', 'تاريخ الاستلام', 'Date Delivered', 'Delivered', 'تاريخ التسليم',
-    'Date', 'التاريخ', 'Notes', 'Remarks', 'ملاحظات', 'No', '#', 'Serial',
+    'Date', 'التاريخ', 'Notes', 'Remarks', 'ملاحظات', 'No', '#', 'Serial', 'S.No', 'Sr No', 'م',
   ].map(normKey)
 );
 
 interface ExtractedSheetTable {
   headers: string[];
+  displayHeaders: string[];
+  headerRowNum: number;
+  maxHeaderScan: number;
   rows: Array<{ rowNum: number; data: Record<string, unknown> }>;
 }
 
+function headerCellMatchesKnown(cellText: string): boolean {
+  const nk = normKey(cellText);
+  if (!nk) return false;
+  if (KNOWN_HEADER_KEYS.has(nk)) return true;
+  const parts = cellText.split(/[\/|\n\r():–—]+/).map(normKey).filter((p) => p.length >= 2);
+  return parts.some((p) => KNOWN_HEADER_KEYS.has(p));
+}
+
+function looksLikeDataRow(row: unknown[]): boolean {
+  let plates = 0;
+  let dates = 0;
+  let nums = 0;
+  for (const cell of row) {
+    if (isEmptyCell(cell)) continue;
+    if (isLikelyPlateValue(cell)) plates += 1;
+    if (typeof cell === 'number') {
+      nums += 1;
+      if (cell > 35000 && cell < 70000) dates += 1;
+    } else if (/^\d{4}-\d{2}-\d{2}|^\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4}$/.test(normStr(cell))) {
+      dates += 1;
+    }
+  }
+  return plates > 0 || dates > 0 || nums >= 2;
+}
+
 /**
- * Scans the top 15 rows to automatically skip company title / banner rows
- * and detect the true table header row (supporting English, Arabic, and day 1..31 headers).
+ * Scans up to 40 top rows to skip company title / KPI summary blocks
+ * and accurately locate the real table header row (including 2-row bilingual headers).
  */
-function extractSheetTable(workbook: XLSX.WorkBook, sheetName: string): ExtractedSheetTable {
+function extractSheetTable(
+  workbook: XLSX.WorkBook,
+  sheetName: string,
+  headerRowOverride?: number
+): ExtractedSheetTable {
   const sheet = workbook.Sheets[sheetName];
-  if (!sheet) return { headers: [], rows: [] };
+  if (!sheet) return { headers: [], displayHeaders: [], headerRowNum: 1, maxHeaderScan: 1, rows: [] };
 
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
-  if (!matrix.length) return { headers: [], rows: [] };
+  if (!matrix.length) return { headers: [], displayHeaders: [], headerRowNum: 1, maxHeaderScan: 1, rows: [] };
 
+  const maxHeaderScan = Math.min(40, matrix.length);
   let bestHeaderIdx = 0;
-  let bestScore = -1;
-  const scanLimit = Math.min(15, matrix.length);
 
-  for (let i = 0; i < scanLimit; i++) {
-    const row = matrix[i];
-    if (!Array.isArray(row)) continue;
-    let nonEmpty = 0;
-    let matched = 0;
-    let dayCols = 0;
-    for (const cell of row) {
-      const s = normStr(cell);
-      if (!s) continue;
-      nonEmpty += 1;
-      if (KNOWN_HEADER_KEYS.has(normKey(s))) matched += 1;
-      if (/^(?:[1-9]|[12]\d|3[01])$/.test(s)) dayCols += 1;
-    }
-    if (nonEmpty < 2) continue;
-    const score = matched * 10 + (dayCols >= 7 ? dayCols * 4 : 0) + nonEmpty;
-    if (score > bestScore) {
-      bestScore = score;
-      bestHeaderIdx = i;
+  if (headerRowOverride && headerRowOverride >= 1 && headerRowOverride <= matrix.length) {
+    bestHeaderIdx = headerRowOverride - 1;
+  } else {
+    let bestScore = -999;
+    for (let i = 0; i < maxHeaderScan; i++) {
+      const row = matrix[i];
+      if (!Array.isArray(row)) continue;
+      let nonEmpty = 0;
+      let textCells = 0;
+      let matched = 0;
+      let dayCols = 0;
+      let numericCells = 0;
+      let plateInRow = 0;
+
+      for (const cell of row) {
+        const s = normStr(cell);
+        if (!s) continue;
+        nonEmpty += 1;
+        if (typeof cell === 'number') {
+          numericCells += 1;
+        } else {
+          textCells += 1;
+          if (headerCellMatchesKnown(s)) matched += 1;
+          if (isLikelyPlateValue(s)) plateInRow += 1;
+        }
+        if (/^(?:[1-9]|[12]\d|3[01])$/.test(s)) dayCols += 1;
+      }
+
+      if (nonEmpty < 2) continue;
+      // Strongly discourage pure data rows from winning as header
+      let score = matched * 14 + (dayCols >= 7 ? dayCols * 4 : 0) + Math.min(textCells, 12) * 2;
+      if (plateInRow > 0) score -= 25;
+      if (numericCells > textCells && dayCols < 7) score -= 20;
+      if (nonEmpty <= 2) score -= 12;
+
+      // Check the next few rows — a true header sits directly above real data rows!
+      let dataRowsBelow = 0;
+      for (let k = i + 1; k < Math.min(i + 6, matrix.length); k++) {
+        const below = matrix[k];
+        if (Array.isArray(below) && looksLikeDataRow(below)) dataRowsBelow += 1;
+      }
+      if (matched >= 2 && dataRowsBelow >= 2) {
+        score += 18;
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestHeaderIdx = i;
+      }
     }
   }
 
+  let dataStartIdx = bestHeaderIdx + 1;
   const rawHeaderRow = Array.isArray(matrix[bestHeaderIdx]) ? matrix[bestHeaderIdx] : [];
-  const headers = rawHeaderRow.map((cell, colIdx) => {
-    const s = normStr(cell);
-    return s || `__col_${colIdx}`;
-  });
+  let combinedHeaderRow = rawHeaderRow.map((c) => normStr(c));
+
+  // If the very next row looks like a second-language sub-header (no plates/dates/numbers), merge it
+  if (!headerRowOverride && bestHeaderIdx + 1 < matrix.length) {
+    const nextRow = matrix[bestHeaderIdx + 1];
+    if (Array.isArray(nextRow) && !looksLikeDataRow(nextRow)) {
+      const subMatches = nextRow.filter((c) => {
+        const s = normStr(c);
+        return s && (headerCellMatchesKnown(s) || /[\u0600-\u06FF]/.test(s));
+      }).length;
+      if (subMatches >= 2) {
+        const maxLen = Math.max(combinedHeaderRow.length, nextRow.length);
+        combinedHeaderRow = Array.from({ length: maxLen }, (_, idx) => {
+          const top = combinedHeaderRow[idx] ?? '';
+          const sub = normStr(nextRow[idx]);
+          if (top && sub && top !== sub) return `${top} / ${sub}`;
+          return top || sub;
+        });
+        dataStartIdx = bestHeaderIdx + 2;
+      }
+    }
+  }
+
+  const headers = combinedHeaderRow.map((s, colIdx) => s || `__col_${colIdx + 1}`);
+  const displayHeaders = headers.filter((h) => !h.startsWith('__col_'));
 
   const rows: Array<{ rowNum: number; data: Record<string, unknown> }> = [];
-  for (let r = bestHeaderIdx + 1; r < matrix.length; r++) {
+  for (let r = dataStartIdx; r < matrix.length; r++) {
     const arr = matrix[r];
     if (!Array.isArray(arr)) continue;
     const hasAnyValue = arr.some((c) => !isEmptyCell(c));
@@ -369,7 +563,35 @@ function extractSheetTable(workbook: XLSX.WorkBook, sheetName: string): Extracte
     rows.push({ rowNum: r + 1, data: obj });
   }
 
-  return { headers, rows };
+  return {
+    headers,
+    displayHeaders,
+    headerRowNum: bestHeaderIdx + 1,
+    maxHeaderScan,
+    rows,
+  };
+}
+
+/**
+ * Automatically detects which column most likely contains Saudi vehicle plate numbers
+ * when header matching fails (e.g., unusual or blank header label).
+ */
+function guessPlateColumn(headers: string[], rows: Array<{ rowNum: number; data: Record<string, unknown> }>): string | undefined {
+  const sample = rows.slice(0, 25);
+  if (!sample.length) return undefined;
+  let bestCol: string | undefined;
+  let bestHits = 0;
+  for (const h of headers) {
+    let hits = 0;
+    for (const r of sample) {
+      if (isLikelyPlateValue(r.data[h])) hits += 1;
+    }
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestCol = h;
+    }
+  }
+  return bestHits >= Math.max(2, Math.floor(sample.length * 0.4)) ? bestCol : undefined;
 }
 
 /**
@@ -410,8 +632,8 @@ export function detectSheetTarget(workbook: XLSX.WorkBook, sheetName: string): E
   if (hasAny(['Basic Salary', 'Allowances', 'Deductions', 'Designation', 'الراتب الأساسي', 'المسمى الوظيفي'])) return 'employees';
   if (hasAny(['Trip No', 'Departure Date', 'Delivery Date', 'Cargo', 'رقم الرحلة', 'تاريخ المغادرة'])) return 'trips';
   if (hasAny(['Issue', 'Problem', 'Penalty Amount', 'العطل', 'المشكلة'])) return 'fleet-issues';
-  if (hasAny(['Date Received', 'Date Delivered', 'List Date', 'Make', 'تاريخ الاستلام', 'تاريخ التسليم', 'الماركة'])) return 'customer-cars';
-  if (hasAny(['Driver Name', 'Iqama No', 'Plate No', 'اسم السائق', 'رقم الإقامة', 'رقم اللوحة'])) return 'drivers';
+  if (hasAny([...MAKE_ALIASES, 'Date Received', 'Date Delivered', 'List Date', 'تاريخ الاستلام', 'تاريخ التسليم'])) return 'customer-cars';
+  if (hasAny([...DRIVER_NAME_ALIASES, ...PLATE_ALIASES, 'Iqama No', 'رقم الإقامة'])) return 'drivers';
 
   return 'ignore';
 }
@@ -504,7 +726,7 @@ function findMatchingDriver(
     if (byName) return byName;
   }
   if (plateNo) {
-    const byPlate = drivers.find((d) => d.plateNo && normCompare(d.plateNo) === normCompare(plateNo));
+    const byPlate = drivers.find((d) => d.plateNo && normPlate(d.plateNo) === normPlate(plateNo));
     if (byPlate) return byPlate;
   }
   return undefined;
@@ -530,8 +752,16 @@ function processSheetIntoState(
   sheetName: string,
   working: WorkspaceSnapshotData,
   options: ImportOptions
-): { rows: ImportPreviewRow[]; counts: ImportCounts } {
-  const { rows: tableRows } = extractSheetTable(workbook, sheetName);
+): { rows: ImportPreviewRow[]; counts: ImportCounts; headerRowNum: number; headers: string[]; maxHeaderScan: number } {
+  const override = options.sheetOverrides?.[sheetName];
+  const {
+    rows: tableRows,
+    headers,
+    displayHeaders,
+    headerRowNum,
+    maxHeaderScan,
+  } = extractSheetTable(workbook, sheetName, override?.headerRow);
+  const autoPlateCol = override?.plateColumn || guessPlateColumn(headers, tableRows);
   const rows: ImportPreviewRow[] = [];
   const counts = emptyCounts();
   const mode = options.updateMode;
@@ -546,8 +776,9 @@ function processSheetIntoState(
   if (target === 'drivers') {
     const list = [...working.drivers];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const nameEn = pickStr(m, ['Driver Name', 'Name', 'Name En', 'Driver', 'اسم السائق', 'الاسم']);
+      const nameEn = pickStr(m, DRIVER_NAME_ALIASES, override?.nameColumn);
       const nameAr = pickStr(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية']);
       const iqamaNo = pickStr(m, ['Iqama No', 'Iqama', 'ID No', 'رقم الإقامة', 'الإقامة']);
       if (!nameEn && !nameAr) {
@@ -566,7 +797,7 @@ function processSheetIntoState(
       const driverNoIn = pickStr(m, ['No', '#', 'Driver No', 'رقم']);
       const mobileIn = pickStr(m, ['Mobile', 'Phone', 'Mobile No', 'رقم الجوال', 'الجوال']);
       const carTypeIn = pickStr(m, ['Car Type', 'Vehicle Type', 'Vehicle', 'نوع المركبة']);
-      const plateNoIn = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const plateNoIn = pickStr(m, PLATE_ALIASES, override?.plateColumn) || (autoPlateCol ? normStr(data[autoPlateCol]) : '');
       const plateArIn = pickStr(m, ['Plate Arabic', 'Plate Ar', 'اللوحة بالعربية']);
       const branchIn = pickStr(m, ['Branch', 'City', 'الفرع']);
       const joiningDateIn = pickDate(m, ['Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق']);
@@ -655,8 +886,9 @@ function processSheetIntoState(
   } else if (target === 'employees') {
     const list = [...working.employees];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const nameEn = pickStr(m, ['Employee Name', 'Name', 'Name En', 'Employee', 'اسم الموظف', 'الاسم']);
+      const nameEn = pickStr(m, EMPLOYEE_NAME_ALIASES, override?.nameColumn);
       const nameAr = pickStr(m, ['Arabic Name', 'Name Ar', 'الاسم بالعربية']);
       const iqamaNo = pickStr(m, ['Iqama No', 'Iqama', 'رقم الإقامة', 'الإقامة']);
       if (!nameEn && !nameAr) {
@@ -836,10 +1068,11 @@ function processSheetIntoState(
   } else if (target === 'trips') {
     const list = [...working.trips];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const driverName = pickStr(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']);
+      const driverName = pickStr(m, DRIVER_NAME_ALIASES, override?.nameColumn);
       const iqamaNo = pickStr(m, ['Iqama', 'Iqama No', 'رقم الإقامة']);
-      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة']);
+      const plateNo = pickStr(m, PLATE_ALIASES, override?.plateColumn);
       const origin = pickStr(m, ['Origin', 'From', 'من']);
       const destination = pickStr(m, ['Destination', 'To', 'إلى', 'الى']);
       const tripNo = pickStr(m, ['Trip No', 'Trip #', 'No', 'رقم الرحلة']);
@@ -1082,10 +1315,11 @@ function processSheetIntoState(
   } else if (target === 'driver-penalties') {
     const list = [...working.driverPenalties];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const driverName = pickStr(m, ['Driver', 'Driver Name', 'اسم السائق', 'السائق']);
+      const driverName = pickStr(m, DRIVER_NAME_ALIASES, override?.nameColumn);
       const iqamaNo = pickStr(m, ['Iqama', 'Iqama No', 'رقم الإقامة']);
-      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة']);
+      const plateNo = pickStr(m, PLATE_ALIASES, override?.plateColumn);
       const amountIn = pickNum(m, ['Amount', 'Penalty Amount', 'المبلغ', 'الغرامة']);
       const matchedDriver = findMatchingDriver(working.drivers, driverName, iqamaNo, plateNo);
       if (!matchedDriver || amountIn === null || amountIn <= 0) {
@@ -1182,8 +1416,10 @@ function processSheetIntoState(
   } else if (target === 'car-penalties') {
     const list = [...working.carPenalties];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const plateNo =
+        pickStr(m, PLATE_ALIASES, override?.plateColumn) || (autoPlateCol ? normStr(data[autoPlateCol]) : '');
       const amountIn = pickNum(m, ['Amount', 'Fine', 'المبلغ', 'الغرامة']);
       if (!plateNo || amountIn === null || amountIn <= 0) {
         track('skip');
@@ -1211,7 +1447,7 @@ function processSheetIntoState(
       const matchIdx = list.findIndex(
         (c) =>
           (violationNo && normCompare(c.violationNo) === normCompare(violationNo)) ||
-          (normCompare(c.plateNo) === normCompare(plateNo) && dateIn && c.date === dateIn && c.amount === amountIn)
+          (normPlate(c.plateNo) === normPlate(plateNo) && dateIn && c.date === dateIn && c.amount === amountIn)
       );
 
       if (matchIdx >= 0) {
@@ -1290,8 +1526,10 @@ function processSheetIntoState(
   } else if (target === 'fleet-issues') {
     const list = [...working.fleetIssues];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
+      const plateNo =
+        pickStr(m, PLATE_ALIASES, override?.plateColumn) || (autoPlateCol ? normStr(data[autoPlateCol]) : '');
       const issue = pickStr(m, ['Issue', 'Problem', 'Description', 'العطل', 'المشكلة']);
       if (!plateNo || !issue) {
         track('skip');
@@ -1315,7 +1553,7 @@ function processSheetIntoState(
 
       const matchIdx = list.findIndex(
         (f) =>
-          normCompare(f.plateNo) === normCompare(plateNo) &&
+          normPlate(f.plateNo) === normPlate(plateNo) &&
           (!dateIn || f.date === dateIn) &&
           normCompare(f.issue) === normCompare(issue)
       );
@@ -1386,9 +1624,12 @@ function processSheetIntoState(
   } else if (target === 'customer-cars') {
     const list = [...working.customerCars];
     for (const { rowNum, data } of tableRows) {
+      if (isSummaryRow(data)) continue;
       const m = buildRowMap(data);
-      const plateNo = pickStr(m, ['Plate No', 'Plate', 'رقم اللوحة', 'اللوحة']);
-      const makeIn = pickStr(m, ['Make', 'Model', 'Car', 'Brand', 'الشركة المصنعة', 'الماركة', 'السيارة']);
+      const plateNo =
+        pickStr(m, PLATE_ALIASES, override?.plateColumn) ||
+        (autoPlateCol ? normStr(data[autoPlateCol]) : '');
+      const makeIn = pickStr(m, MAKE_ALIASES);
       if (!plateNo) {
         track('skip');
         rows.push({
@@ -1412,7 +1653,7 @@ function processSheetIntoState(
       const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
       const statusParsed = parseCustomerCarStatus(pickRaw(m, ['Status', 'الحالة']).value);
 
-      const matchIdx = list.findIndex((c) => normCompare(c.plateNo) === normCompare(plateNo));
+      const matchIdx = list.findIndex((c) => normPlate(c.plateNo) === normPlate(plateNo));
       if (matchIdx >= 0) {
         const existing = list[matchIdx];
         const changes: FieldChange[] = [];
@@ -1487,7 +1728,13 @@ function processSheetIntoState(
     working.customerCars = list;
   }
 
-  return { rows, counts };
+  return {
+    rows,
+    counts,
+    headerRowNum,
+    headers: displayHeaders.length ? displayHeaders : headers,
+    maxHeaderScan,
+  };
 }
 
 function targetToSnapshotKey(target: ExcelImportTarget): keyof WorkspaceSnapshotData {
@@ -1544,7 +1791,13 @@ export function buildImportPlan(
     customerCars: [...current.customerCars],
   };
 
-  const { rows, counts } = processSheetIntoState(target, workbook, sheetName, working, options);
+  const { rows, counts, headerRowNum, headers, maxHeaderScan } = processSheetIntoState(
+    target,
+    workbook,
+    sheetName,
+    working,
+    options
+  );
   const nextData: Partial<WorkspaceSnapshotData> = {};
   if (counts.newCount > 0 || counts.updateCount > 0) {
     const key = targetToSnapshotKey(target);
@@ -1552,7 +1805,7 @@ export function buildImportPlan(
     (nextData as Record<string, unknown>)[key] = working[key];
   }
 
-  return { target, rows, counts, nextData };
+  return { target, rows, counts, nextData, headerRowNum, headers, maxHeaderScan };
 }
 
 /**
@@ -1594,11 +1847,25 @@ export function buildWorkbookSyncPlan(
   for (const name of orderedNames) {
     const target = sheetTargets[name] ?? 'ignore';
     if (target === 'ignore') {
-      resultMap.set(name, { sheetName: name, target: 'ignore', rows: [], counts: emptyCounts() });
+      resultMap.set(name, {
+        sheetName: name,
+        target: 'ignore',
+        rows: [],
+        counts: emptyCounts(),
+        headerRowNum: 1,
+        headers: [],
+        maxHeaderScan: 1,
+      });
       continue;
     }
-    const { rows, counts } = processSheetIntoState(target, workbook, name, working, options);
-    resultMap.set(name, { sheetName: name, target, rows, counts });
+    const { rows, counts, headerRowNum, headers, maxHeaderScan } = processSheetIntoState(
+      target,
+      workbook,
+      name,
+      working,
+      options
+    );
+    resultMap.set(name, { sheetName: name, target, rows, counts, headerRowNum, headers, maxHeaderScan });
     allRows.push(...rows);
     totals.newCount += counts.newCount;
     totals.updateCount += counts.updateCount;
@@ -1617,7 +1884,16 @@ export function buildWorkbookSyncPlan(
 
   return {
     sheets: workbook.SheetNames.map(
-      (name) => resultMap.get(name) ?? { sheetName: name, target: 'ignore', rows: [], counts: emptyCounts() }
+      (name) =>
+        resultMap.get(name) ?? {
+          sheetName: name,
+          target: 'ignore',
+          rows: [],
+          counts: emptyCounts(),
+          headerRowNum: 1,
+          headers: [],
+          maxHeaderScan: 1,
+        }
     ),
     rows: allRows,
     counts: totals,

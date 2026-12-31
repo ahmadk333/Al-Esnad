@@ -11,6 +11,7 @@ import {
   type ImportPreviewRow,
   type ImportUpdateMode,
   type ParsedWorkbook,
+  type SheetColumnOverride,
 } from '../utils/excelImport';
 import { EXCEL_IMPORT_EVENT, type ExcelImportTarget } from '../utils/excelImportEvent';
 import { Modal } from './Modal';
@@ -115,6 +116,7 @@ export function ExcelImportModal() {
   const [fileName, setFileName] = useState('');
   const [sheetName, setSheetName] = useState('');
   const [sheetTargets, setSheetTargets] = useState<Record<string, ExcelImportTarget | 'ignore'>>({});
+  const [sheetOverrides, setSheetOverrides] = useState<Record<string, SheetColumnOverride>>({});
   const [updateMode, setUpdateMode] = useState<ImportUpdateMode>('update-and-fill');
   const [attendanceMonth, setAttendanceMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('changes');
@@ -135,6 +137,7 @@ export function ExcelImportModal() {
       setFileName('');
       setSheetName('');
       setSheetTargets({});
+      setSheetOverrides({});
       setPreviewFilter('changes');
       setOpen(true);
     };
@@ -160,6 +163,7 @@ export function ExcelImportModal() {
       setParsed(wb);
       setFileName(file.name);
       setSheetTargets(detected);
+      setSheetOverrides({});
       setSheetName(findBestSheetForTarget(wb.workbook, target));
       setPreviewFilter('changes');
 
@@ -191,16 +195,28 @@ export function ExcelImportModal() {
     return buildImportPlan(target, parsed.workbook, sheetName, snapshot, {
       updateMode,
       attendanceMonthKey: attendanceMonth,
+      sheetOverrides,
     });
-  }, [parsed, mode, sheetName, target, snapshot, updateMode, attendanceMonth]);
+  }, [parsed, mode, sheetName, target, snapshot, updateMode, attendanceMonth, sheetOverrides]);
 
   const workbookPlan = useMemo(() => {
     if (!parsed || mode !== 'auto') return null;
     return buildWorkbookSyncPlan(parsed.workbook, sheetTargets, snapshot, {
       updateMode,
       attendanceMonthKey: attendanceMonth,
+      sheetOverrides,
     });
-  }, [parsed, mode, sheetTargets, snapshot, updateMode, attendanceMonth]);
+  }, [parsed, mode, sheetTargets, snapshot, updateMode, attendanceMonth, sheetOverrides]);
+
+  const updateOverride = (name: string, patch: Partial<SheetColumnOverride>) => {
+    setSheetOverrides((prev) => ({
+      ...prev,
+      [name]: {
+        ...prev[name],
+        ...patch,
+      },
+    }));
+  };
 
   const activePlan = mode === 'auto' ? workbookPlan : singlePlan;
 
@@ -422,42 +438,223 @@ export function ExcelImportModal() {
                 `الأوراق المكتشفة (${workbookPlan.sheets.length})`
               )}
             </div>
-            <div className="divide-y divide-slate-100 max-h-44 overflow-y-auto">
-              {workbookPlan.sheets.map((s) => (
-                <div key={s.sheetName} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="font-medium text-slate-900 truncate max-w-[180px]" title={s.sheetName}>
-                    {s.sheetName}
-                  </div>
-                  <select
-                    value={sheetTargets[s.sheetName] ?? 'ignore'}
-                    onChange={(e) =>
-                      setSheetTargets((prev) => ({
-                        ...prev,
-                        [s.sheetName]: e.target.value as ExcelImportTarget | 'ignore',
-                      }))
-                    }
-                    className="px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md"
-                  >
-                    <option value="ignore">{t('Ignore this sheet', 'تجاهل هذه الورقة')}</option>
-                    {TARGET_OPTIONS.map((opt) => (
-                      <option key={opt.id} value={opt.id}>
-                        {isAr ? opt.labelAr : opt.labelEn}
-                      </option>
-                    ))}
-                  </select>
-                  {s.target !== 'ignore' ? (
-                    <div className="flex items-center gap-1.5 text-[11px] font-mono">
-                      <span className="text-emerald-700">+{s.counts.newCount}</span>
-                      <span className="text-amber-700">~{s.counts.updateCount}</span>
-                      <span className="text-slate-400">={s.counts.unchangedCount}</span>
-                      {s.counts.skipCount > 0 && <span className="text-rose-600">!{s.counts.skipCount}</span>}
+            <div className="divide-y divide-slate-100 max-h-64 overflow-y-auto">
+              {workbookPlan.sheets.map((s) => {
+                const ov = sheetOverrides[s.sheetName];
+                const needsMapping =
+                  s.target !== 'ignore' &&
+                  (s.counts.skipCount > 0 || Boolean(ov?.headerRow || ov?.plateColumn || ov?.nameColumn));
+                const usesPlate =
+                  s.target === 'customer-cars' ||
+                  s.target === 'car-penalties' ||
+                  s.target === 'fleet-issues' ||
+                  s.target === 'drivers';
+                const usesName =
+                  s.target === 'drivers' ||
+                  s.target === 'employees' ||
+                  s.target === 'trips' ||
+                  s.target === 'driver-penalties';
+                return (
+                  <div key={s.sheetName} className="px-3 py-2 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-medium text-slate-900 truncate max-w-[180px]" title={s.sheetName}>
+                        {s.sheetName}
+                      </div>
+                      <select
+                        value={sheetTargets[s.sheetName] ?? 'ignore'}
+                        onChange={(e) =>
+                          setSheetTargets((prev) => ({
+                            ...prev,
+                            [s.sheetName]: e.target.value as ExcelImportTarget | 'ignore',
+                          }))
+                        }
+                        className="px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md"
+                      >
+                        <option value="ignore">{t('Ignore this sheet', 'تجاهل هذه الورقة')}</option>
+                        {TARGET_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {isAr ? opt.labelAr : opt.labelEn}
+                          </option>
+                        ))}
+                      </select>
+                      {s.target !== 'ignore' ? (
+                        <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                          <span className="text-emerald-700">+{s.counts.newCount}</span>
+                          <span className="text-amber-700">~{s.counts.updateCount}</span>
+                          <span className="text-slate-400">={s.counts.unchangedCount}</span>
+                          {s.counts.skipCount > 0 && <span className="text-rose-600">!{s.counts.skipCount}</span>}
+                        </div>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">{t('Ignored', 'متجاهلة')}</span>
+                      )}
                     </div>
-                  ) : (
-                    <span className="text-[11px] text-slate-400">{t('Ignored', 'متجاهلة')}</span>
-                  )}
-                </div>
-              ))}
+
+                    {needsMapping && (
+                      <div className="bg-amber-50/70 border border-amber-200 rounded-md p-2 space-y-1.5 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="inline-flex items-center gap-1 text-slate-700">
+                            <span>{t('Header row:', 'صف العناوين:')}</span>
+                            <select
+                              value={ov?.headerRow ?? ''}
+                              onChange={(e) =>
+                                updateOverride(s.sheetName, {
+                                  headerRow: e.target.value ? Number(e.target.value) : undefined,
+                                })
+                              }
+                              className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px]"
+                            >
+                              <option value="">
+                                {t(`Auto (Row ${s.headerRowNum})`, `تلقائي (صف ${s.headerRowNum})`)}
+                              </option>
+                              {Array.from({ length: Math.min(35, Math.max(s.maxHeaderScan, s.headerRowNum)) }, (_, i) => i + 1).map((rn) => (
+                                <option key={rn} value={rn}>
+                                  {t(`Row ${rn}`, `صف ${rn}`)}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          {usesPlate && s.headers.length > 0 && (
+                            <label className="inline-flex items-center gap-1 text-slate-700">
+                              <span>{t('Plate column:', 'عمود اللوحة:')}</span>
+                              <select
+                                value={ov?.plateColumn ?? ''}
+                                onChange={(e) =>
+                                  updateOverride(s.sheetName, { plateColumn: e.target.value || undefined })
+                                }
+                                className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px] max-w-[160px]"
+                              >
+                                <option value="">{t('Auto-detect', 'كشف تلقائي')}</option>
+                                {s.headers.map((h) => (
+                                  <option key={h} value={h}>
+                                    {h}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
+
+                          {usesName && s.headers.length > 0 && (
+                            <label className="inline-flex items-center gap-1 text-slate-700">
+                              <span>{t('Name column:', 'عمود الاسم:')}</span>
+                              <select
+                                value={ov?.nameColumn ?? ''}
+                                onChange={(e) =>
+                                  updateOverride(s.sheetName, { nameColumn: e.target.value || undefined })
+                                }
+                                className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px] max-w-[160px]"
+                              >
+                                <option value="">{t('Auto-detect', 'كشف تلقائي')}</option>
+                                {s.headers.map((h) => (
+                                  <option key={h} value={h}>
+                                    {h}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
+                        </div>
+                        {s.headers.length > 0 && (
+                          <div className="text-[10px] text-amber-900/80 truncate" title={s.headers.join(' | ')}>
+                            {t('Detected columns:', 'الأعمدة المكتشفة:')} {s.headers.slice(0, 12).join(' · ')}
+                            {s.headers.length > 12 ? ` (+${s.headers.length - 12})` : ''}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
+          </div>
+        )}
+
+        {/* Single-section Header Row & Column Mapping helper when rows are skipped */}
+        {mode === 'single' &&
+          singlePlan &&
+          (singlePlan.counts.skipCount > 0 ||
+            Boolean(
+              sheetOverrides[sheetName]?.headerRow ||
+                sheetOverrides[sheetName]?.plateColumn ||
+                sheetOverrides[sheetName]?.nameColumn
+            )) && (
+          <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-2.5 space-y-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-1 text-slate-700">
+                <span>{t('Header row:', 'صف العناوين:')}</span>
+                <select
+                  value={sheetOverrides[sheetName]?.headerRow ?? ''}
+                  onChange={(e) =>
+                    updateOverride(sheetName, {
+                      headerRow: e.target.value ? Number(e.target.value) : undefined,
+                    })
+                  }
+                  className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px]"
+                >
+                  <option value="">
+                    {t(`Auto (Row ${singlePlan.headerRowNum})`, `تلقائي (صف ${singlePlan.headerRowNum})`)}
+                  </option>
+                  {Array.from(
+                    { length: Math.min(35, Math.max(singlePlan.maxHeaderScan, singlePlan.headerRowNum)) },
+                    (_, i) => i + 1
+                  ).map((rn) => (
+                    <option key={rn} value={rn}>
+                      {t(`Row ${rn}`, `صف ${rn}`)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {(target === 'customer-cars' ||
+                target === 'car-penalties' ||
+                target === 'fleet-issues' ||
+                target === 'drivers') &&
+                singlePlan.headers.length > 0 && (
+                  <label className="inline-flex items-center gap-1 text-slate-700">
+                    <span>{t('Plate column:', 'عمود اللوحة:')}</span>
+                    <select
+                      value={sheetOverrides[sheetName]?.plateColumn ?? ''}
+                      onChange={(e) => updateOverride(sheetName, { plateColumn: e.target.value || undefined })}
+                      className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px] max-w-[160px]"
+                    >
+                      <option value="">{t('Auto-detect', 'كشف تلقائي')}</option>
+                      {singlePlan.headers.map((h) => (
+                        <option key={h} value={h}>
+                          {h}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+              {(target === 'drivers' ||
+                target === 'employees' ||
+                target === 'trips' ||
+                target === 'driver-penalties') &&
+                singlePlan.headers.length > 0 && (
+                  <label className="inline-flex items-center gap-1 text-slate-700">
+                    <span>{t('Name column:', 'عمود الاسم:')}</span>
+                    <select
+                      value={sheetOverrides[sheetName]?.nameColumn ?? ''}
+                      onChange={(e) => updateOverride(sheetName, { nameColumn: e.target.value || undefined })}
+                      className="px-1.5 py-0.5 bg-white border border-amber-300 rounded text-[11px] max-w-[160px]"
+                    >
+                      <option value="">{t('Auto-detect', 'كشف تلقائي')}</option>
+                      {singlePlan.headers.map((h) => (
+                        <option key={h} value={h}>
+                          {h}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+            </div>
+            {singlePlan.headers.length > 0 && (
+              <div className="text-[10px] text-amber-900/80 truncate" title={singlePlan.headers.join(' | ')}>
+                {t('Detected columns:', 'الأعمدة المكتشفة:')} {singlePlan.headers.slice(0, 12).join(' · ')}
+                {singlePlan.headers.length > 12 ? ` (+${singlePlan.headers.length - 12})` : ''}
+              </div>
+            )}
           </div>
         )}
 

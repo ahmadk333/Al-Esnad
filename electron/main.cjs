@@ -46,6 +46,46 @@ let mainWindow = null;
 let localServer = null;
 let updaterReady = false;
 let manualUpdateCheck = false;
+let isCheckingUpdate = false;
+let isDownloadingUpdate = false;
+let updateDownloadedReady = false;
+let installAfterDownload = false;
+let lastUpdateCheckAt = 0;
+let restoredFromUpdate = false;
+let startupAuthConsumed = false;
+
+function getUpdateFlagPath() {
+  return path.join(app.getPath('userData'), 'updating-restart.flag');
+}
+
+function readAndClearUpdateFlag() {
+  try {
+    const flagPath = getUpdateFlagPath();
+    if (fs.existsSync(flagPath)) {
+      fs.unlinkSync(flagPath);
+      return true;
+    }
+  } catch {
+    // Ignore flag errors
+  }
+  return false;
+}
+
+function writeUpdateRestartFlag() {
+  try {
+    const flagPath = getUpdateFlagPath();
+    fs.mkdirSync(path.dirname(flagPath), { recursive: true });
+    fs.writeFileSync(flagPath, new Date().toISOString(), 'utf8');
+  } catch {
+    // Ignore flag errors
+  }
+}
+
+function performSilentInstallAndRestart() {
+  if (!autoUpdater || !updaterReady) return;
+  writeUpdateRestartFlag();
+  autoUpdater.quitAndInstall(true, true);
+}
 
 function readUpdateConfig() {
   try {
@@ -117,10 +157,13 @@ function initAutoUpdater() {
   updaterReady = true;
 
   autoUpdater.on('checking-for-update', () => {
+    isCheckingUpdate = true;
     sendUpdateStatus({ status: 'checking' });
   });
 
   autoUpdater.on('update-available', (info) => {
+    isCheckingUpdate = false;
+    lastUpdateCheckAt = Date.now();
     sendUpdateStatus({
       status: 'available',
       version: info && info.version ? String(info.version) : '',
@@ -128,6 +171,8 @@ function initAutoUpdater() {
   });
 
   autoUpdater.on('update-not-available', () => {
+    isCheckingUpdate = false;
+    lastUpdateCheckAt = Date.now();
     if (manualUpdateCheck) {
       sendUpdateStatus({ status: 'not-available' });
     }
@@ -135,6 +180,7 @@ function initAutoUpdater() {
   });
 
   autoUpdater.on('download-progress', (progress) => {
+    isDownloadingUpdate = true;
     sendUpdateStatus({
       status: 'downloading',
       percent: Math.round(Number(progress && progress.percent) || 0),
@@ -142,14 +188,26 @@ function initAutoUpdater() {
   });
 
   autoUpdater.on('update-downloaded', (info) => {
+    isCheckingUpdate = false;
+    isDownloadingUpdate = false;
+    updateDownloadedReady = true;
     manualUpdateCheck = false;
-    sendUpdateStatus({
-      status: 'downloaded',
-      version: info && info.version ? String(info.version) : '',
-    });
+    const version = info && info.version ? String(info.version) : '';
+    if (installAfterDownload) {
+      installAfterDownload = false;
+      sendUpdateStatus({ status: 'installing', version });
+      setTimeout(() => {
+        performSilentInstallAndRestart();
+      }, 1200);
+      return;
+    }
+    sendUpdateStatus({ status: 'downloaded', version });
   });
 
   autoUpdater.on('error', (err) => {
+    isCheckingUpdate = false;
+    isDownloadingUpdate = false;
+    installAfterDownload = false;
     if (manualUpdateCheck) {
       sendUpdateStatus({
         status: 'error',
@@ -161,6 +219,9 @@ function initAutoUpdater() {
 }
 
 async function triggerUpdateCheck(isManual) {
+  if (!isManual && (isCheckingUpdate || isDownloadingUpdate || updateDownloadedReady)) {
+    return;
+  }
   manualUpdateCheck = Boolean(isManual);
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     if (isManual) {
@@ -188,8 +249,10 @@ async function triggerUpdateCheck(isManual) {
     return;
   }
   try {
+    isCheckingUpdate = true;
     await autoUpdater.checkForUpdates();
   } catch (err) {
+    isCheckingUpdate = false;
     if (isManual) {
       sendUpdateStatus({
         status: 'error',
@@ -201,6 +264,15 @@ async function triggerUpdateCheck(isManual) {
 }
 
 function registerUpdaterIpc() {
+  ipcMain.handle('auth:should-restore-session', () => {
+    if (startupAuthConsumed) {
+      // Keep session alive across in-app reloads (Ctrl+R) while the window stays open
+      return true;
+    }
+    startupAuthConsumed = true;
+    return restoredFromUpdate;
+  });
+
   ipcMain.handle('updater:get-version', () => app.getVersion());
   ipcMain.handle('updater:check', async () => {
     await triggerUpdateCheck(true);
@@ -208,8 +280,34 @@ function registerUpdaterIpc() {
   ipcMain.handle('updater:download', async () => {
     if (!autoUpdater || !updaterReady) return;
     try {
+      installAfterDownload = false;
+      isDownloadingUpdate = true;
       await autoUpdater.downloadUpdate();
     } catch (err) {
+      isDownloadingUpdate = false;
+      manualUpdateCheck = true;
+      sendUpdateStatus({
+        status: 'error',
+        message: formatUpdaterError(err),
+      });
+      manualUpdateCheck = false;
+    }
+  });
+  ipcMain.handle('updater:download-and-install', async () => {
+    if (!autoUpdater || !updaterReady) return;
+    if (updateDownloadedReady) {
+      sendUpdateStatus({ status: 'installing' });
+      setTimeout(() => performSilentInstallAndRestart(), 600);
+      return;
+    }
+    try {
+      installAfterDownload = true;
+      isDownloadingUpdate = true;
+      sendUpdateStatus({ status: 'downloading', percent: 0 });
+      await autoUpdater.downloadUpdate();
+    } catch (err) {
+      installAfterDownload = false;
+      isDownloadingUpdate = false;
       manualUpdateCheck = true;
       sendUpdateStatus({
         status: 'error',
@@ -220,7 +318,8 @@ function registerUpdaterIpc() {
   });
   ipcMain.handle('updater:install', () => {
     if (!autoUpdater || !updaterReady) return;
-    autoUpdater.quitAndInstall(false, true);
+    sendUpdateStatus({ status: 'installing' });
+    setTimeout(() => performSilentInstallAndRestart(), 600);
   });
 
   ipcMain.handle('print:save-pdf', async (_event, options) => {
@@ -475,6 +574,13 @@ async function createMainWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.on('focus', () => {
+    // Re-check quietly when user switches back to the app after >2 min
+    if (Date.now() - lastUpdateCheckAt > 2 * 60 * 1000) {
+      void triggerUpdateCheck(false);
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -487,14 +593,18 @@ app.setName(APP_TITLE);
 app.commandLine.appendSwitch('disable-gpu-rasterization');
 
 app.whenReady().then(async () => {
+  restoredFromUpdate = readAndClearUpdateFlag();
   registerUpdaterIpc();
   buildAppMenu();
   await createMainWindow();
 
-  // Quietly check for updates shortly after launch (never blocks offline use)
+  // Quietly check for updates shortly after launch and every 5 minutes while open
   setTimeout(() => {
     void triggerUpdateCheck(false);
   }, 5000);
+  setInterval(() => {
+    void triggerUpdateCheck(false);
+  }, 5 * 60 * 1000);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

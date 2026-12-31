@@ -385,28 +385,38 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   // Auth listener & cloud workspace loader
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (nextUser) => {
-      if (registeringRef.current) {
-        return;
-      }
-      setUser(nextUser);
-      setAuthReady(true);
-      if (!nextUser) {
-        setCloudSynced(false);
-        return;
-      }
-      try {
-        const pendingStaffId = localStorage.getItem('al-esnad-pending-staff-id');
-        if (pendingStaffId) {
-          setSettings((prev) => ({ ...prev, userIdCode: prev.userIdCode || pendingStaffId }));
-          localStorage.removeItem('al-esnad-pending-staff-id');
+    let active = true;
+    let unsub: (() => void) | undefined;
+
+    void authPersistenceReady.then(() => {
+      if (!active) return;
+      unsub = onAuthStateChanged(auth, async (nextUser) => {
+        if (registeringRef.current) {
+          return;
         }
-      } catch {
-        // Ignore storage errors
-      }
-      await loadCloudWorkspace(nextUser);
+        setUser(nextUser);
+        setAuthReady(true);
+        if (!nextUser) {
+          setCloudSynced(false);
+          return;
+        }
+        try {
+          const pendingStaffId = localStorage.getItem('al-esnad-pending-staff-id');
+          if (pendingStaffId) {
+            setSettings((prev) => ({ ...prev, userIdCode: prev.userIdCode || pendingStaffId }));
+            localStorage.removeItem('al-esnad-pending-staff-id');
+          }
+        } catch {
+          // Ignore storage errors
+        }
+        await loadCloudWorkspace(nextUser);
+      });
     });
-    return unsub;
+
+    return () => {
+      active = false;
+      unsub?.();
+    };
   }, [loadCloudWorkspace]);
 
   const signIn = useCallback(async () => {

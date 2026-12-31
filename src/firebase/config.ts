@@ -1,9 +1,11 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
   browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
   setPersistence,
+  signOut,
 } from 'firebase/auth';
 import {
   doc,
@@ -35,10 +37,28 @@ try {
 
 export const db = firestoreInstance;
 export const auth = getAuth(app);
-// Auto-logout when the software window or browser tab closes (local offline data stays preserved)
-export const authPersistenceReady = setPersistence(auth, browserSessionPersistence).catch((err) => {
-  console.warn('Could not enforce session-only auth persistence:', err);
-});
+// In desktop app: stay logged in across automatic update restarts,
+// while still auto-logging out after a normal manual close/reopen.
+// In web browsers: keep session-only persistence (auto-logout on tab close).
+export const authPersistenceReady = (async () => {
+  try {
+    const desktopBridge = typeof window !== 'undefined' ? window.alEsnadDesktop : undefined;
+    if (desktopBridge?.isDesktopApp && desktopBridge.shouldRestoreSession) {
+      await setPersistence(auth, browserLocalPersistence);
+      const keepSession = await desktopBridge.shouldRestoreSession();
+      if (!keepSession) {
+        await auth.authStateReady();
+        if (auth.currentUser) {
+          await signOut(auth);
+        }
+      }
+      return;
+    }
+    await setPersistence(auth, browserSessionPersistence);
+  } catch (err) {
+    console.warn('Could not configure auth persistence:', err);
+  }
+})();
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 

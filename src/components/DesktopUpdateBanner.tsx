@@ -15,7 +15,7 @@ export function DesktopUpdateBanner() {
     const unsubscribe = bridge.onUpdateStatus((next) => {
       if (next.status === 'checking' && !next.manual) return;
       if (next.status === 'downloading') setStartingDownload(false);
-      if (next.status === 'downloaded') setStartingDownload(false);
+      if (next.status === 'downloaded' || next.status === 'installing') setStartingDownload(false);
       if (next.status === 'error') setStartingDownload(false);
       setPayload(next);
     });
@@ -34,10 +34,15 @@ export function DesktopUpdateBanner() {
   const bridge = window.alEsnadDesktop;
   if (!bridge?.isDesktopApp || !payload) return null;
 
-  const handleDownload = async () => {
-    if (!bridge.downloadUpdate) return;
+  const handleUpdateAndRestart = async () => {
     setStartingDownload(true);
-    await bridge.downloadUpdate();
+    if (bridge.downloadAndInstallUpdate) {
+      await bridge.downloadAndInstallUpdate();
+      return;
+    }
+    if (bridge.downloadUpdate) {
+      await bridge.downloadUpdate();
+    }
   };
 
   const handleInstall = async () => {
@@ -62,7 +67,9 @@ export function DesktopUpdateBanner() {
         <div className="mt-0.5 shrink-0">
           {payload.status === 'checking' && <Loader2 className="w-5 h-5 text-[#D7B35F] animate-spin" />}
           {payload.status === 'available' && <Download className="w-5 h-5 text-[#D7B35F]" />}
-          {payload.status === 'downloading' && <Loader2 className="w-5 h-5 text-[#D7B35F] animate-spin" />}
+          {(payload.status === 'downloading' || payload.status === 'installing') && (
+            <Loader2 className="w-5 h-5 text-[#D7B35F] animate-spin" />
+          )}
           {payload.status === 'downloaded' && <CheckCircle2 className="w-5 h-5 text-emerald-400" />}
           {payload.status === 'not-available' && <CheckCircle2 className="w-5 h-5 text-emerald-400" />}
           {(payload.status === 'error' || payload.status === 'unconfigured') && (
@@ -90,23 +97,23 @@ export function DesktopUpdateBanner() {
               </div>
               <div className="text-xs text-slate-300 mt-0.5">
                 {t(
-                  'Your saved data stays safe when updating.',
-                  'تبقى جميع بياناتك المحفوظة آمنة أثناء التحديث.'
+                  'Installs automatically and keeps you signed in.',
+                  'يتم التثبيت تلقائياً وإعادة التشغيل دون الحاجة لتسجيل الدخول مجدداً.'
                 )}
               </div>
               <div className="flex items-center gap-2 mt-3">
                 <button
                   type="button"
                   disabled={startingDownload}
-                  onClick={() => void handleDownload()}
+                  onClick={() => void handleUpdateAndRestart()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-[#A17A28] hover:bg-[#B88E34] text-white rounded-lg cursor-pointer disabled:opacity-60"
                 >
                   {startingDownload ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Download className="w-3.5 h-3.5" />
+                    <RefreshCw className="w-3.5 h-3.5" />
                   )}
-                  {t('Update Now', 'تحديث الآن')}
+                  {t('Update & Restart', 'تحديث وإعادة التشغيل')}
                 </button>
                 <button
                   type="button"
@@ -127,11 +134,34 @@ export function DesktopUpdateBanner() {
                   `جارٍ تنزيل التحديث... ${payload.percent ?? 0}%`
                 )}
               </div>
+              <div className="text-xs text-slate-300 mt-0.5">
+                {t(
+                  'Will restart automatically — you will stay signed in.',
+                  'سيتم إعادة التشغيل تلقائياً مع بقائك مسجلاً للدخول.'
+                )}
+              </div>
               <div className="w-full h-1.5 bg-white/15 rounded-full overflow-hidden mt-2.5">
                 <div
                   className="h-full bg-[#D7B35F] transition-all duration-200"
                   style={{ width: `${Math.min(100, Math.max(2, payload.percent ?? 0))}%` }}
                 />
+              </div>
+            </>
+          )}
+
+          {payload.status === 'installing' && (
+            <>
+              <div className="text-sm font-semibold">
+                {t(
+                  `Installing update${payload.version ? ` (v${payload.version})` : ''}...`,
+                  `جارٍ تثبيت التحديث${payload.version ? ` (الإصدار ${payload.version})` : ''}...`
+                )}
+              </div>
+              <div className="text-xs text-slate-300 mt-0.5">
+                {t(
+                  'Restarting automatically. You will stay signed in.',
+                  'جارٍ إعادة التشغيل تلقائياً مع بقائك مسجلاً للدخول.'
+                )}
               </div>
             </>
           )}
@@ -146,8 +176,8 @@ export function DesktopUpdateBanner() {
               </div>
               <div className="text-xs text-slate-300 mt-0.5">
                 {t(
-                  'Restart the software to apply all new changes.',
-                  'أعد تشغيل البرنامج لتطبيق التحديثات الجديدة.'
+                  'Restart automatically to apply changes and stay signed in.',
+                  'أعد التشغيل لتطبيق التحديثات مع بقائك مسجلاً للدخول.'
                 )}
               </div>
               <div className="flex items-center gap-2 mt-3">
@@ -157,7 +187,7 @@ export function DesktopUpdateBanner() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
-                  {t('Restart & Install', 'إعادة التشغيل والتثبيت')}
+                  {t('Restart & Apply', 'إعادة التشغيل والتطبيق')}
                 </button>
               </div>
             </>
@@ -209,14 +239,16 @@ export function DesktopUpdateBanner() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={dismiss}
-          className="text-slate-400 hover:text-white cursor-pointer shrink-0"
-          aria-label={t('Dismiss', 'إغلاق')}
-        >
-          <X className="w-4 h-4" />
-        </button>
+        {payload.status !== 'installing' && (
+          <button
+            type="button"
+            onClick={dismiss}
+            className="text-slate-400 hover:text-white cursor-pointer shrink-0"
+            aria-label={t('Dismiss', 'إغلاق')}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
       </div>
     </div>
   );
