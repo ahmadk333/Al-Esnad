@@ -30,8 +30,8 @@ const TARGET_OPTIONS: Array<{
     id: 'drivers',
     labelEn: 'Drivers & Fleet',
     labelAr: 'السائقون والأسطول',
-    hintEn: 'Driver Name, Arabic Name, Iqama No, Mobile, Car Type, Plate No, Branch, Joining Date, Left Date, Status (Current / Left / Fired)',
-    hintAr: 'اسم السائق، الاسم بالعربية، رقم الإقامة، الجوال، نوع المركبة، رقم اللوحة، الفرع، الحالة (Current / Left / Fired)',
+    hintEn: 'Driver Name, Arabic Name, Iqama No, Mobile, Car Type, Plate No, Branch, Status (Current / Left / Fired), Basic Salary, Allowances, Trip Bonus, Advance, Deductions',
+    hintAr: 'اسم السائق، الاسم بالعربية، الإقامة، الجوال، المركبة، اللوحة، الفرع، الحالة، الراتب الأساسي، البدلات، مكافأة الرحلات، السلفة، الخصومات',
   },
   {
     id: 'trips',

@@ -15,6 +15,7 @@ export type NavSection =
   | 'drivers'
   | 'trips'
   | 'employees'
+  | 'closing'
   | 'attendance'
   | 'finance'
   | 'invoices'
@@ -48,6 +49,11 @@ export interface Driver {
   joiningDate?: string;
   leftDate?: string;
   status: DriverStatus;
+  basicSalary?: number;
+  allowances?: number;
+  tripBonus?: number;
+  advance?: number;
+  deductions?: number;
   notes?: string;
 }
 

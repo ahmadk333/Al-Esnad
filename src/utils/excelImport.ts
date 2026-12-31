@@ -143,7 +143,7 @@ function normCompare(val: string | undefined): string {
     .trim();
 }
 
-function normPlate(val: string | undefined): string {
+export function normPlate(val: string | undefined): string {
   return (val ?? '').toLowerCase().replace(/[\s\-–—_\/\\.]+/g, '').trim();
 }
 
@@ -406,7 +406,10 @@ const KNOWN_HEADER_KEYS = new Set(
     'Trip No', 'Trip #', 'رقم الرحلة', 'Departure Date', 'Departure', 'Delivery Date', 'Delivery',
     'Origin', 'From', 'من', 'Destination', 'To', 'إلى', 'الى', 'Cargo', 'Load', 'الحمولة',
     'Designation', 'Position', 'Role', 'Job Title', 'المسمى الوظيفي',
-    'Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي', 'Allowances', 'Allowance', 'البدلات', 'Deductions', 'Deduction', 'الخصومات',
+    'Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي', 'الأساسي', 'Allowances', 'Allowance', 'البدلات',
+    'Trip Bonus', 'Bonus', 'Trip Allowance', 'Commission', 'مكافأة', 'مكافأة رحلات', 'عمولة',
+    'Advance', 'Salary Advance', 'Loan', 'سلفة', 'السلفة',
+    'Deductions', 'Deduction', 'Other Deductions', 'الخصومات', 'خصومات', 'خصم',
     'Voucher No', 'Voucher #', 'رقم السند', 'رقم الأمر', 'Paid To', 'Beneficiary', 'Payee', 'المستفيد',
     'Description', 'Details', 'Reason', 'البيان', 'الوصف', 'Invoice No', 'Invoice', 'رقم الفاتورة',
     'Payment Method', 'Method', 'طريقة الدفع', 'Amount', 'Total', 'SAR', 'المبلغ', 'Source', 'المصدر',
@@ -802,6 +805,11 @@ function processSheetIntoState(
       const branchIn = pickStr(m, ['Branch', 'City', 'الفرع']);
       const joiningDateIn = pickDate(m, ['Joining Date', 'Joined', 'Join Date', 'تاريخ الالتحاق']);
       const leftDateIn = pickDate(m, ['Left Date', 'Fired Date', 'Exit Date', 'تاريخ المغادرة', 'تاريخ الفصل']);
+      const basicIn = pickNum(m, ['Basic Salary', 'Basic', 'Salary', 'الراتب الأساسي', 'الأساسي']);
+      const allowIn = pickNum(m, ['Allowances', 'Allowance', 'البدلات']);
+      const bonusIn = pickNum(m, ['Trip Bonus', 'Bonus', 'Trip Allowance', 'Commission', 'مكافأة', 'مكافأة رحلات', 'عمولة']);
+      const advanceIn = pickNum(m, ['Advance', 'Salary Advance', 'Loan', 'سلفة', 'السلفة']);
+      const deductIn = pickNum(m, ['Deductions', 'Deduction', 'Other Deductions', 'الخصومات', 'خصومات', 'خصم']);
       const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
 
       if (matchIdx >= 0) {
@@ -824,6 +832,11 @@ function processSheetIntoState(
             statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
+          basicSalary: mergeFieldNum(existing, 'basicSalary', basicIn, 'Basic Salary', mode, changes, true),
+          allowances: mergeFieldNum(existing, 'allowances', allowIn, 'Allowances', mode, changes, true),
+          tripBonus: mergeFieldNum(existing, 'tripBonus', bonusIn, 'Trip Bonus', mode, changes, true),
+          advance: mergeFieldNum(existing, 'advance', advanceIn, 'Advance', mode, changes, false),
+          deductions: mergeFieldNum(existing, 'deductions', deductIn, 'Deductions', mode, changes, false),
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
         };
 
@@ -867,6 +880,11 @@ function processSheetIntoState(
           joiningDate: joiningDateIn,
           leftDate: leftDateIn,
           status: statusParsed ?? 'Current',
+          basicSalary: basicIn ?? 0,
+          allowances: allowIn ?? 0,
+          tripBonus: bonusIn ?? 0,
+          advance: advanceIn ?? 0,
+          deductions: deductIn ?? 0,
           notes: notesIn,
         };
         list.push(created);
@@ -1901,3 +1919,106 @@ export function buildWorkbookSyncPlan(
     changedTargets: Array.from(changedSet),
   };
 }
+
+/**
+ * Generates and downloads a pre-filled multi-sheet Month-End Closing Excel template (.xlsx)
+ * matching all import headers so re-uploading produces zero skipped rows.
+ */
+export function downloadClosingExcelTemplate(
+  snapshot: Pick<WorkspaceSnapshotData, 'employees' | 'drivers' | 'driverPenalties' | 'carPenalties' | 'attendance'>,
+  monthKey: string
+): void {
+  const wb = XLSX.utils.book_new();
+
+  // 1. Employees Payroll sheet
+  const empRows = snapshot.employees.map((e) => ({
+    'Employee Name': e.nameEn,
+    'Arabic Name': e.nameAr ?? '',
+    'Iqama No': e.iqamaNo ?? '',
+    'Designation': e.designationEn,
+    'Branch': e.branch,
+    'Mobile': e.mobile ?? '',
+    'Basic Salary': e.basicSalary ?? 0,
+    'Allowances': e.allowances ?? 0,
+    'Deductions': e.deductions ?? 0,
+    'Notes': e.notes ?? '',
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(empRows.length ? empRows : [
+    { 'Employee Name': '', 'Arabic Name': '', 'Iqama No': '', 'Designation': '', 'Branch': 'Jeddah', 'Mobile': '', 'Basic Salary': 0, 'Allowances': 0, 'Deductions': 0, 'Notes': '' },
+  ]), 'Employees');
+
+  // 2. Drivers Payroll sheet
+  const drvRows = snapshot.drivers.map((d) => ({
+    'Driver Name': d.nameEn,
+    'Arabic Name': d.nameAr ?? '',
+    'Iqama No': d.iqamaNo ?? '',
+    'Plate No': d.plateNo ?? '',
+    'Car Type': d.carType ?? '',
+    'Branch': d.branch,
+    'Mobile': d.mobile ?? '',
+    'Status': d.status,
+    'Basic Salary': d.basicSalary ?? 0,
+    'Allowances': d.allowances ?? 0,
+    'Trip Bonus': d.tripBonus ?? 0,
+    'Advance': d.advance ?? 0,
+    'Deductions': d.deductions ?? 0,
+    'Notes': d.notes ?? '',
+  }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(drvRows.length ? drvRows : [
+    { 'Driver Name': '', 'Arabic Name': '', 'Iqama No': '', 'Plate No': '', 'Car Type': 'Trailer', 'Branch': 'Jeddah', 'Mobile': '', 'Status': 'Current', 'Basic Salary': 0, 'Allowances': 0, 'Trip Bonus': 0, 'Advance': 0, 'Deductions': 0, 'Notes': '' },
+  ]), 'Drivers');
+
+  // 3. Driver Penalties sheet (only Outstanding by default so user adds new or reviews open ones)
+  const dpRows = snapshot.driverPenalties
+    .filter((p) => p.status === 'Outstanding' || (p.date ?? '').startsWith(monthKey))
+    .map((p) => ({
+      'Driver Name': p.driverName,
+      'Date': p.date,
+      'Time': p.time ?? '',
+      'Penalty Type': p.penaltyType,
+      'Amount': p.amount,
+      'Status': p.status,
+      'Remarks': p.remarks ?? '',
+    }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(dpRows.length ? dpRows : [
+    { 'Driver Name': '', 'Date': `${monthKey}-01`, 'Time': '', 'Penalty Type': 'Extra Diesel', 'Amount': 0, 'Status': 'Outstanding', 'Remarks': '' },
+  ]), 'Driver Penalties');
+
+  // 4. Car Fines / Traffic Violations sheet (auto-linked to drivers by Plate No)
+  const cpRows = snapshot.carPenalties
+    .filter((c) => c.status === 'Unpaid' || (c.date ?? '').startsWith(monthKey) || (c.batchDate ?? '').startsWith(monthKey))
+    .map((c) => ({
+      'Plate No': c.plateNo,
+      'Mark': c.mark ?? '',
+      'Amount': c.amount,
+      'Date': c.date ?? '',
+      'Batch Date': c.batchDate ?? '',
+      'City': c.city ?? '',
+      'Violation No': c.violationNo ?? '',
+      'Status': c.status,
+      'Remarks': c.remarks ?? '',
+    }));
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cpRows.length ? cpRows : [
+    { 'Plate No': '', 'Mark': '', 'Amount': 0, 'Date': `${monthKey}-01`, 'Batch Date': `${monthKey}-01`, 'City': 'Jeddah', 'Violation No': '', 'Status': 'Unpaid', 'Remarks': '' },
+  ]), 'Traffic Violations');
+
+  // 5. Attendance sheet for selected month
+  const [yr, mo] = monthKey.split('-').map(Number);
+  const daysInMonth = yr && mo ? new Date(yr, mo, 0).getDate() : 30;
+  const attSheet = snapshot.attendance.find((a) => a.monthKey === monthKey);
+  const attRows = snapshot.employees.map((e) => {
+    const rec: Record<string, string> = {
+      'Employee Name': e.nameEn,
+      'Iqama No': e.iqamaNo ?? '',
+    };
+    const empDays = attSheet?.records[e.id] ?? {};
+    for (let d = 1; d <= daysInMonth; d++) {
+      rec[String(d)] = empDays[String(d)] ?? '';
+    }
+    return rec;
+  });
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(attRows), 'Attendance');
+
+  XLSX.writeFile(wb, `Al-Esnad-Month-End-Closing-${monthKey}.xlsx`);
+}
+

@@ -204,6 +204,19 @@ html[data-density="compact"] main table thead th {
     page-break-inside: avoid;
   }
 
+  .payslip-page {
+    padding: 0 !important;
+    border: none !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .payslip-page + .payslip-page {
+    break-before: page;
+    page-break-before: always;
+    border-top: none !important;
+  }
+
   .no-print {
     display: none !important;
   }

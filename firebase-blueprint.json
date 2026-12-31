@@ -33,6 +33,11 @@
         "joiningDate": { "type": "string", "maxLength": 24 },
         "leftDate": { "type": "string", "maxLength": 24 },
         "status": { "type": "string", "enum": ["Current", "Left", "Fired"] },
+        "basicSalary": { "type": "number" },
+        "allowances": { "type": "number" },
+        "tripBonus": { "type": "number" },
+        "advance": { "type": "number" },
+        "deductions": { "type": "number" },
         "notes": { "type": "string", "maxLength": 500 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

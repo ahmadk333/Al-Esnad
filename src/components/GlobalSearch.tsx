@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Truck,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
@@ -36,6 +37,7 @@ const CATEGORY_ICONS: Record<NavSection, React.ComponentType<{ className?: strin
   drivers: Truck,
   trips: Route,
   employees: Users,
+  closing: Wallet,
   attendance: Users,
   finance: Receipt,
   invoices: FileText,

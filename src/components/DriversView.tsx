@@ -84,7 +84,27 @@ export function DriversView() {
   const handleExport = () => {
     exportToCsv(
       'al-esnad-drivers',
-      ['No', 'Driver Name', 'Arabic Name', 'Iqama No', 'Mobile', 'Car Type', 'Plate No', 'Plate Arabic', 'Branch', 'Joining Date', 'Left Date', 'Status', 'Total Trips', 'Notes'],
+      [
+        'No',
+        'Driver Name',
+        'Arabic Name',
+        'Iqama No',
+        'Mobile',
+        'Car Type',
+        'Plate No',
+        'Plate Arabic',
+        'Branch',
+        'Joining Date',
+        'Left Date',
+        'Status',
+        'Basic Salary',
+        'Allowances',
+        'Trip Bonus',
+        'Advance',
+        'Deductions',
+        'Total Trips',
+        'Notes',
+      ],
       filtered.map((d) => [
         d.driverNo,
         d.nameEn,
@@ -98,6 +118,11 @@ export function DriversView() {
         d.joiningDate,
         d.leftDate,
         d.status,
+        d.basicSalary ?? 0,
+        d.allowances ?? 0,
+        d.tripBonus ?? 0,
+        d.advance ?? 0,
+        d.deductions ?? 0,
         tripCountByDriver.get(d.id)?.total ?? 0,
         d.notes,
       ])
@@ -434,6 +459,68 @@ export function DriversView() {
                   />
                 </label>
               )}
+              <div className="sm:col-span-2 pt-3 mt-1 border-t border-slate-100">
+                <div className="text-xs font-semibold text-slate-800 mb-3">
+                  {t('Monthly Payroll (Optional — SAR)', 'الراتب الشهري (اختياري — ر.س)')}
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">{t('Basic Salary', 'الأساسي')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={editing.basicSalary ?? 0}
+                      onChange={(e) => setEditing({ ...editing, basicSalary: Number(e.target.value) || 0 })}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">{t('Allowances', 'البدلات')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={editing.allowances ?? 0}
+                      onChange={(e) => setEditing({ ...editing, allowances: Number(e.target.value) || 0 })}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">{t('Trip Bonus', 'مكافأة رحلات')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={editing.tripBonus ?? 0}
+                      onChange={(e) => setEditing({ ...editing, tripBonus: Number(e.target.value) || 0 })}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+                    />
+                  </label>
+                  <label className="block">
+                    <span className="text-[11px] font-medium text-slate-600">{t('Advance', 'سلفة')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={editing.advance ?? 0}
+                      onChange={(e) => setEditing({ ...editing, advance: Number(e.target.value) || 0 })}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+                    />
+                  </label>
+                  <label className="block col-span-2 sm:col-span-1">
+                    <span className="text-[11px] font-medium text-slate-600">{t('Deductions', 'خصومات أخرى')}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      value={editing.deductions ?? 0}
+                      onChange={(e) => setEditing({ ...editing, deductions: Number(e.target.value) || 0 })}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs font-mono border border-slate-200 rounded-lg focus:outline-none focus:border-slate-500"
+                    />
+                  </label>
+                </div>
+              </div>
               <label className="block sm:col-span-2">
                 <span className="text-xs font-medium text-slate-700">{t('Notes', 'ملاحظات')}</span>
                 <textarea

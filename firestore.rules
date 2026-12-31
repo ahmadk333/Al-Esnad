@@ -80,7 +80,7 @@ service cloud.firestore {
 
     function isValidDriver(data) {
       return data.keys().hasAll(['ownerId', 'nameEn', 'branch', 'status', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'notes', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'basicSalary', 'allowances', 'tripBonus', 'advance', 'deductions', 'notes', 'createdAt', 'updatedAt']) &&
         isReqStr(data, 'ownerId', 1, 128) &&
         isOptStr(data, 'driverNo', 24) &&
         isReqStr(data, 'nameEn', 1, 120) &&
@@ -94,6 +94,11 @@ service cloud.firestore {
         isOptStr(data, 'joiningDate', 24) &&
         isOptStr(data, 'leftDate', 24) &&
         (data.status == 'Current' || data.status == 'Left' || data.status == 'Fired') &&
+        (!('basicSalary' in data) || isAmount(data.basicSalary, 500000)) &&
+        (!('allowances' in data) || isAmount(data.allowances, 500000)) &&
+        (!('tripBonus' in data) || isAmount(data.tripBonus, 500000)) &&
+        (!('advance' in data) || isAmount(data.advance, 500000)) &&
+        (!('deductions' in data) || isAmount(data.deductions, 500000)) &&
         isOptStr(data, 'notes', 500) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -351,7 +356,7 @@ service cloud.firestore {
           isAdmin() || (
             existing().ownerId == request.auth.uid &&
             isImmutablePreserved() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'notes', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['driverNo', 'nameEn', 'nameAr', 'iqamaNo', 'mobile', 'carType', 'plateNo', 'plateAr', 'branch', 'joiningDate', 'leftDate', 'status', 'basicSalary', 'allowances', 'tripBonus', 'advance', 'deductions', 'notes', 'updatedAt'])
           )
         );
         allow delete: if isVerified() && isValidId(driverId) && (isAdmin() || existing().ownerId == request.auth.uid);

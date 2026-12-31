@@ -237,6 +237,11 @@ export function driverPayload(d: Driver, ownerId: string, isCreate: boolean) {
     joiningDate: sanitizeString(d.joiningDate, 24),
     leftDate: sanitizeString(d.leftDate, 24),
     status: d.status,
+    basicSalary: sanitizeAmount(d.basicSalary ?? 0, 500000),
+    allowances: sanitizeAmount(d.allowances ?? 0, 500000),
+    tripBonus: sanitizeAmount(d.tripBonus ?? 0, 500000),
+    advance: sanitizeAmount(d.advance ?? 0, 500000),
+    deductions: sanitizeAmount(d.deductions ?? 0, 500000),
     notes: sanitizeString(d.notes, 500),
     updatedAt: serverTimestamp(),
   };

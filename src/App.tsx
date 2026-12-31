@@ -20,6 +20,7 @@ import {
   ShieldAlert,
   Truck,
   Users,
+  Wallet,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -44,6 +45,7 @@ import { PrintDocHeader } from './components/PrintDocHeader';
 import { PrintPreviewModal } from './components/PrintPreviewModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { QuotationsView } from './components/QuotationsView';
+import { SalaryClosingView } from './components/SalaryClosingView';
 import { SettingsView } from './components/SettingsView';
 import { TripsView } from './components/TripsView';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
@@ -79,6 +81,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'fleet-issues', labelEn: 'Fleet Issues', labelAr: 'أعطال الأسطول', groupId: 'operations', icon: AlertTriangle },
   { id: 'customer-cars', labelEn: 'Customer Cars', labelAr: 'سيارات العملاء', groupId: 'operations', icon: Car },
   { id: 'employees', labelEn: 'Employees & Payroll', labelAr: 'الموظفون والرواتب', groupId: 'hr-finance', icon: Users },
+  { id: 'closing', labelEn: 'Month-End Closing', labelAr: 'إغلاق الشهر والرواتب', groupId: 'hr-finance', icon: Wallet },
   { id: 'attendance', labelEn: 'Office Attendance', labelAr: 'حضور الموظفين', groupId: 'hr-finance', icon: CalendarCheck },
   { id: 'finance', labelEn: 'Cash & Vouchers', labelAr: 'النقد وأوامر الصرف', groupId: 'hr-finance', icon: Receipt },
   { id: 'invoices', labelEn: 'Invoices', labelAr: 'الفواتير', groupId: 'hr-finance', icon: FileText },
@@ -386,6 +389,7 @@ function Shell() {
           {section === 'drivers' && <DriversView />}
           {section === 'trips' && <TripsView />}
           {section === 'employees' && <EmployeesView />}
+          {section === 'closing' && <SalaryClosingView />}
           {section === 'attendance' && <AttendanceView />}
           {section === 'finance' && <FinanceView />}
           {section === 'invoices' && <InvoicesView />}

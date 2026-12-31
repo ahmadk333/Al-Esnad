@@ -178,6 +178,7 @@ interface WorkspaceContextValue {
   exportBackupJson: () => void;
   importBackupJson: (jsonText: string) => boolean;
   applyBulkImport: (nextData: Partial<WorkspaceSnapshotData>, summary: string) => Promise<void>;
+  markClosingDeductionsSettled: (driverPenaltyIds: string[], carPenaltyIds: string[]) => Promise<void>;
   resetToSeedDefaults: () => void;
 }
 
@@ -1164,6 +1165,54 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const markClosingDeductionsSettled = useCallback(
+    async (driverPenaltyIds: string[], carPenaltyIds: string[]) => {
+      const dpSet = new Set(driverPenaltyIds);
+      const cpSet = new Set(carPenaltyIds);
+      if (dpSet.size === 0 && cpSet.size === 0) return;
+
+      const updatedDpList: DriverPenalty[] = [];
+      const updatedCpList: CarPenalty[] = [];
+
+      const nextDriverPenalties = driverPenalties.map((p) => {
+        if (dpSet.has(p.id) && p.status !== 'Deducted') {
+          const next: DriverPenalty = { ...p, status: 'Deducted' };
+          updatedDpList.push(next);
+          return next;
+        }
+        return p;
+      });
+
+      const nextCarPenalties = carPenalties.map((c) => {
+        if (cpSet.has(c.id) && c.status !== 'Paid') {
+          const next: CarPenalty = { ...c, status: 'Paid' };
+          updatedCpList.push(next);
+          return next;
+        }
+        return c;
+      });
+
+      setDriverPenalties(nextDriverPenalties);
+      setCarPenalties(nextCarPenalties);
+
+      await persistIfSynced(async (wsId, ownerId) => {
+        await Promise.all([
+          ...updatedDpList.map((p) =>
+            upsertEntity(wsId, 'driverPenalties', p.id, driverPenaltyPayload(p, ownerId, false), false)
+          ),
+          ...updatedCpList.map((c) =>
+            upsertEntity(wsId, 'carPenalties', c.id, carPenaltyPayload(c, ownerId, false), false)
+          ),
+        ]);
+      });
+
+      showToast(
+        `Closing finalized: ${updatedDpList.length} driver penalties marked Deducted, ${updatedCpList.length} car fines marked Paid.`
+      );
+    },
+    [driverPenalties, carPenalties, persistIfSynced, showToast]
+  );
+
   const resetToSeedDefaults = useCallback(() => {
     setDrivers(SEED_DRIVERS);
     setTrips(SEED_TRIPS);
@@ -1243,6 +1292,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       exportBackupJson,
       importBackupJson,
       applyBulkImport,
+      markClosingDeductionsSettled,
       resetToSeedDefaults,
     }),
     [
@@ -1308,6 +1358,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       exportBackupJson,
       importBackupJson,
       applyBulkImport,
+      markClosingDeductionsSettled,
       resetToSeedDefaults,
     ]
   );
