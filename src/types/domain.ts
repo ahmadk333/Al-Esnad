@@ -24,6 +24,7 @@ export type NavSection =
   | 'fleet-issues'
   | 'customer-cars'
   | 'quotations'
+  | 'documents'
   | 'settings';
 
 export interface WorkspaceDoc {

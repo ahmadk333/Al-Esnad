@@ -26,6 +26,7 @@ import { trBranch, trCarType, trDriverStatus } from '../utils/i18n';
 import { openPrintPreview } from '../utils/printPreview';
 import { BrandLogo } from './BrandLogo';
 import { Modal } from './Modal';
+import { MonthlyHistoryCard } from './MonthlyHistoryCard';
 
 type ClosingTab = 'all' | 'employees' | 'drivers';
 type PenaltyScope = 'all-open' | 'month-only';
@@ -944,6 +945,15 @@ export function SalaryClosingView() {
           </div>
         </div>
       )}
+
+      {/* Every Month Details & History */}
+      <div className="no-print">
+        <MonthlyHistoryCard
+          selectedMonth={monthKey}
+          onSelectMonth={(mk) => setMonthKey(mk)}
+          defaultExpanded={true}
+        />
+      </div>
 
       {/* Quick Edit Driver Payroll Modal */}
       <Modal

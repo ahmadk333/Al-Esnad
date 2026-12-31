@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileWarning,
+  FolderOpen,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -30,6 +31,7 @@ import { BrandLogo } from './components/BrandLogo';
 import { CarPenaltiesView } from './components/CarPenaltiesView';
 import { CustomerCarsView } from './components/CustomerCarsView';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
+import { DocumentsView } from './components/DocumentsView';
 import { DriverPenaltiesView } from './components/DriverPenaltiesView';
 import { DriversView } from './components/DriversView';
 import { EmployeesView } from './components/EmployeesView';
@@ -48,6 +50,8 @@ import { QuotationsView } from './components/QuotationsView';
 import { SalaryClosingView } from './components/SalaryClosingView';
 import { SettingsView } from './components/SettingsView';
 import { TripsView } from './components/TripsView';
+import { UpdateBell } from './components/UpdateBell';
+import { DesktopUpdateProvider } from './context/DesktopUpdateContext';
 import { LanguageProvider, useLanguage } from './context/LanguageContext';
 import { useWorkspace, WorkspaceProvider } from './context/WorkspaceContext';
 import { useOnlineStatus } from './hooks/usePWAInstall';
@@ -88,6 +92,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'driver-penalties', labelEn: 'Driver Penalties', labelAr: 'مخالفات السائقين', groupId: 'compliance', icon: ShieldAlert },
   { id: 'car-penalties', labelEn: 'Traffic Violations', labelAr: 'المخالفات المرورية', groupId: 'compliance', icon: FileWarning },
   { id: 'quotations', labelEn: 'Quotations', labelAr: 'عروض الأسعار', groupId: 'commercial', icon: FileSpreadsheet },
+  { id: 'documents', labelEn: 'Documents', labelAr: 'المستندات', groupId: 'system', icon: FolderOpen },
   { id: 'settings', labelEn: 'Settings', labelAr: 'الإعدادات', groupId: 'system', icon: Settings },
 ];
 
@@ -343,6 +348,7 @@ function Shell() {
               <span className="hidden sm:inline">{t('Print', 'طباعة')}</span>
             </button>
             <PWAInstallButton variant="compact" />
+            <UpdateBell onOpenSettings={() => handleSelect('settings')} />
             {cloudSynced && isOnline && (
               <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-emerald-700 whitespace-nowrap">
                 <Cloud className="w-3.5 h-3.5" />
@@ -398,6 +404,7 @@ function Shell() {
           {section === 'fleet-issues' && <FleetIssuesView />}
           {section === 'customer-cars' && <CustomerCarsView />}
           {section === 'quotations' && <QuotationsView />}
+          {section === 'documents' && <DocumentsView />}
           {section === 'settings' && <SettingsView />}
         </main>
       </div>
@@ -419,8 +426,11 @@ function Shell() {
         onClose={() => setPrintPreviewOpen(false)}
       />
 
-      {/* Excel / CSV Daily Import Modal */}
+      {/* Excel / Word / PDF Smart Import Modal */}
       <ExcelImportModal />
+
+      {/* Active update download/restart indicator (signed-in only) */}
+      <DesktopUpdateBanner />
 
       {/* Toast notification */}
       {toastNode}
@@ -432,10 +442,11 @@ export default function App() {
   return (
     <ErrorBoundary>
       <LanguageProvider>
-        <WorkspaceProvider>
-          <Shell />
-          <DesktopUpdateBanner />
-        </WorkspaceProvider>
+        <DesktopUpdateProvider>
+          <WorkspaceProvider>
+            <Shell />
+          </WorkspaceProvider>
+        </DesktopUpdateProvider>
       </LanguageProvider>
     </ErrorBoundary>
   );

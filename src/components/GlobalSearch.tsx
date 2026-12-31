@@ -5,6 +5,7 @@ import {
   FileSpreadsheet,
   FileText,
   FileWarning,
+  FolderOpen,
   Receipt,
   Route,
   Search,
@@ -46,6 +47,7 @@ const CATEGORY_ICONS: Record<NavSection, React.ComponentType<{ className?: strin
   'fleet-issues': AlertTriangle,
   'customer-cars': Car,
   quotations: FileSpreadsheet,
+  documents: FolderOpen,
   settings: Search,
 };
 

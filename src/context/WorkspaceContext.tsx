@@ -11,6 +11,7 @@ import {
   signOut,
   updatePassword,
   updateProfile,
+  verifyBeforeUpdateEmail,
   type User,
 } from 'firebase/auth';
 import { SEED_CAR_PENALTIES } from '../data/seedCarPenalties';
@@ -93,6 +94,33 @@ function loadLocalSnapshot(): Partial<LocalSnapshot> | null {
   }
 }
 
+export type DataFilterMode = 'date' | 'month' | 'year';
+export type DataCleanupTarget =
+  | 'trips'
+  | 'vouchers'
+  | 'invoices'
+  | 'driverPenalties'
+  | 'carPenalties'
+  | 'fleetIssues'
+  | 'customerCars'
+  | 'attendance';
+
+export interface DataFilterRequest {
+  mode: DataFilterMode;
+  value: string; // YYYY-MM-DD | YYYY-MM | YYYY
+  targets: DataCleanupTarget[];
+}
+
+export function matchesDateFilter(rawDate: string | undefined, mode: DataFilterMode, value: string): boolean {
+  const v = value.trim();
+  if (!v) return false;
+  const d = (rawDate ?? '').trim();
+  if (!d) return false;
+  if (mode === 'date') return d.slice(0, 10) === v.slice(0, 10);
+  if (mode === 'month') return d.slice(0, 7) === v.slice(0, 7);
+  return d.slice(0, 4) === v.slice(0, 4);
+}
+
 function saveLocalSnapshot(snap: LocalSnapshot): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(snap));
@@ -124,6 +152,7 @@ interface WorkspaceContextValue {
   refreshUser: () => Promise<void>;
   updateUserProfileName: (name: string) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  changeEmail: (currentPassword: string, newEmail: string) => Promise<void>;
   logout: () => Promise<void>;
   syncPdfToCloud: () => Promise<void>;
   saveAllNow: () => Promise<void>;
@@ -179,6 +208,7 @@ interface WorkspaceContextValue {
   importBackupJson: (jsonText: string) => boolean;
   applyBulkImport: (nextData: Partial<WorkspaceSnapshotData>, summary: string) => Promise<void>;
   markClosingDeductionsSettled: (driverPenaltyIds: string[], carPenaltyIds: string[]) => Promise<void>;
+  deleteDataByFilter: (req: DataFilterRequest) => Promise<number>;
   resetToSeedDefaults: () => void;
 }
 
@@ -558,6 +588,37 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         await reauthenticateWithCredential(current, cred);
         await updatePassword(current, newPassword);
         showToast('Password updated securely.');
+      } catch (err) {
+        const msg = mapAuthError(err);
+        showToast(msg, 'error');
+        throw new Error(msg);
+      }
+    },
+    [showToast]
+  );
+
+  const changeEmail = useCallback(
+    async (currentPassword: string, newEmail: string) => {
+      const current = auth.currentUser;
+      if (!current || !current.email) {
+        throw new Error('Please sign in with an email & password account first.');
+      }
+      const trimmed = newEmail.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+        throw new Error('Please enter a valid email address.');
+      }
+      if (trimmed.toLowerCase() === current.email.toLowerCase()) {
+        throw new Error('New email must be different from your current email.');
+      }
+      try {
+        const cred = EmailAuthProvider.credential(current.email, currentPassword);
+        await reauthenticateWithCredential(current, cred);
+        await verifyBeforeUpdateEmail(current, trimmed);
+        setUserRevision((v) => v + 1);
+        showToast(
+          `Confirmation link sent to ${trimmed}. Click it to complete your email change.`,
+          'info'
+        );
       } catch (err) {
         const msg = mapAuthError(err);
         showToast(msg, 'error');
@@ -1213,6 +1274,180 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     [driverPenalties, carPenalties, persistIfSynced, showToast]
   );
 
+  const deleteDataByFilter = useCallback(
+    async (req: DataFilterRequest): Promise<number> => {
+      const { mode, value, targets } = req;
+      const targetSet = new Set(targets);
+      const val = value.trim();
+      if (!val || targetSet.size === 0) return 0;
+
+      const tripDeleteIds: string[] = [];
+      const voucherDeleteIds: string[] = [];
+      const invoiceDeleteIds: string[] = [];
+      const dpDeleteIds: string[] = [];
+      const cpDeleteIds: string[] = [];
+      const fiDeleteIds: string[] = [];
+      const ccDeleteIds: string[] = [];
+      const attDeleteIds: string[] = [];
+      const attUpdatedSheets: AttendanceSheet[] = [];
+
+      const nextTrips = targetSet.has('trips')
+        ? trips.filter((t) => {
+            const match = matchesDateFilter(t.departureDate || t.deliveryDate, mode, val);
+            if (match) tripDeleteIds.push(t.id);
+            return !match;
+          })
+        : trips;
+
+      const nextVouchers = targetSet.has('vouchers')
+        ? vouchers.filter((v) => {
+            const match = matchesDateFilter(v.date || v.monthKey, mode, val);
+            if (match) voucherDeleteIds.push(v.id);
+            return !match;
+          })
+        : vouchers;
+
+      const nextInvoices = targetSet.has('invoices')
+        ? invoices.filter((inv) => {
+            const match = matchesDateFilter(inv.issueDate, mode, val);
+            if (match) invoiceDeleteIds.push(inv.id);
+            return !match;
+          })
+        : invoices;
+
+      const nextDp = targetSet.has('driverPenalties')
+        ? driverPenalties.filter((p) => {
+            const match = matchesDateFilter(p.date, mode, val);
+            if (match) dpDeleteIds.push(p.id);
+            return !match;
+          })
+        : driverPenalties;
+
+      const nextCp = targetSet.has('carPenalties')
+        ? carPenalties.filter((c) => {
+            const match = matchesDateFilter(c.date || c.batchDate, mode, val);
+            if (match) cpDeleteIds.push(c.id);
+            return !match;
+          })
+        : carPenalties;
+
+      const nextFi = targetSet.has('fleetIssues')
+        ? fleetIssues.filter((f) => {
+            const match = matchesDateFilter(f.date, mode, val);
+            if (match) fiDeleteIds.push(f.id);
+            return !match;
+          })
+        : fleetIssues;
+
+      const nextCc = targetSet.has('customerCars')
+        ? customerCars.filter((c) => {
+            const match = matchesDateFilter(c.listDate || c.dateReceived || c.dateDelivered, mode, val);
+            if (match) ccDeleteIds.push(c.id);
+            return !match;
+          })
+        : customerCars;
+
+      let attRemovedEntries = 0;
+      const nextAttendance = targetSet.has('attendance')
+        ? attendance.filter((sheet) => {
+            if (mode === 'date') {
+              const targetMonth = val.slice(0, 7);
+              const dayKey = String(Number(val.slice(8, 10)));
+              if (sheet.monthKey !== targetMonth) return true;
+              let touched = false;
+              const nextRecords: AttendanceSheet['records'] = {};
+              for (const [empId, rec] of Object.entries(sheet.records)) {
+                if (rec && dayKey in rec) {
+                  touched = true;
+                  attRemovedEntries += 1;
+                  const copy = { ...rec };
+                  delete copy[dayKey];
+                  nextRecords[empId] = copy;
+                } else {
+                  nextRecords[empId] = rec;
+                }
+              }
+              if (touched) {
+                const updated: AttendanceSheet = { ...sheet, records: nextRecords };
+                attUpdatedSheets.push(updated);
+              }
+              return true;
+            }
+            const match = matchesDateFilter(sheet.monthKey, mode, val);
+            if (match) {
+              attDeleteIds.push(sheet.id);
+              attRemovedEntries += 1;
+            }
+            return !match;
+          })
+        : attendance;
+
+      const totalRemoved =
+        tripDeleteIds.length +
+        voucherDeleteIds.length +
+        invoiceDeleteIds.length +
+        dpDeleteIds.length +
+        cpDeleteIds.length +
+        fiDeleteIds.length +
+        ccDeleteIds.length +
+        attRemovedEntries;
+
+      if (totalRemoved === 0) {
+        showToast('No matching records found for the selected period.', 'info');
+        return 0;
+      }
+
+      if (targetSet.has('trips')) setTrips(nextTrips);
+      if (targetSet.has('vouchers')) setVouchers(nextVouchers);
+      if (targetSet.has('invoices')) setInvoices(nextInvoices);
+      if (targetSet.has('driverPenalties')) setDriverPenalties(nextDp);
+      if (targetSet.has('carPenalties')) setCarPenalties(nextCp);
+      if (targetSet.has('fleetIssues')) setFleetIssues(nextFi);
+      if (targetSet.has('customerCars')) setCustomerCars(nextCc);
+      if (targetSet.has('attendance')) {
+        setAttendance(
+          nextAttendance.map((sheet) => {
+            const updated = attUpdatedSheets.find((u) => u.id === sheet.id);
+            return updated ?? sheet;
+          })
+        );
+      }
+
+      await persistIfSynced(async (wsId, ownerId) => {
+        const tasks: Array<Promise<void>> = [
+          ...tripDeleteIds.map((id) => removeEntity(wsId, 'trips', id)),
+          ...voucherDeleteIds.map((id) => removeEntity(wsId, 'vouchers', id)),
+          ...invoiceDeleteIds.map((id) => removeEntity(wsId, 'invoices', id)),
+          ...dpDeleteIds.map((id) => removeEntity(wsId, 'driverPenalties', id)),
+          ...cpDeleteIds.map((id) => removeEntity(wsId, 'carPenalties', id)),
+          ...fiDeleteIds.map((id) => removeEntity(wsId, 'fleetIssues', id)),
+          ...ccDeleteIds.map((id) => removeEntity(wsId, 'customerCars', id)),
+          ...attDeleteIds.map((id) => removeEntity(wsId, 'attendance', id)),
+          ...attUpdatedSheets.map((s) => upsertAttendanceSheet(wsId, ownerId, s, true)),
+        ];
+        // Run in chunks of 25 to avoid saturating Firestore writes
+        for (let i = 0; i < tasks.length; i += 25) {
+          await Promise.all(tasks.slice(i, i + 25));
+        }
+      });
+
+      showToast(`Removed ${totalRemoved} record(s) for ${val}.`, 'info');
+      return totalRemoved;
+    },
+    [
+      trips,
+      vouchers,
+      invoices,
+      driverPenalties,
+      carPenalties,
+      fleetIssues,
+      customerCars,
+      attendance,
+      persistIfSynced,
+      showToast,
+    ]
+  );
+
   const resetToSeedDefaults = useCallback(() => {
     setDrivers(SEED_DRIVERS);
     setTrips(SEED_TRIPS);
@@ -1252,6 +1487,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       refreshUser,
       updateUserProfileName,
       changePassword,
+      changeEmail,
       logout,
       syncPdfToCloud,
       saveAllNow,
@@ -1293,6 +1529,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       importBackupJson,
       applyBulkImport,
       markClosingDeductionsSettled,
+      deleteDataByFilter,
       resetToSeedDefaults,
     }),
     [
@@ -1318,6 +1555,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       refreshUser,
       updateUserProfileName,
       changePassword,
+      changeEmail,
       logout,
       syncPdfToCloud,
       saveAllNow,
@@ -1359,6 +1597,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       importBackupJson,
       applyBulkImport,
       markClosingDeductionsSettled,
+      deleteDataByFilter,
       resetToSeedDefaults,
     ]
   );

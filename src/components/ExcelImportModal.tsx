@@ -7,12 +7,12 @@ import {
   buildWorkbookSyncPlan,
   detectSheetTarget,
   findBestSheetForTarget,
-  readExcelFile,
   type ImportPreviewRow,
   type ImportUpdateMode,
   type ParsedWorkbook,
   type SheetColumnOverride,
 } from '../utils/excelImport';
+import { IMPORT_ACCEPT, readDocumentAsWorkbook } from '../utils/documentImport';
 import { EXCEL_IMPORT_EVENT, type ExcelImportTarget } from '../utils/excelImportEvent';
 import { Modal } from './Modal';
 
@@ -151,9 +151,12 @@ export function ExcelImportModal() {
     if (!file) return;
     setReadingFile(true);
     try {
-      const wb = await readExcelFile(file);
+      const wb = await readDocumentAsWorkbook(file);
       if (!wb.sheetNames.length) {
-        showToast(t('This Excel file has no sheets.', 'ملف الإكسل لا يحتوي على أي أوراق عمل.'), 'error');
+        showToast(
+          t('No readable tables or data found in this file.', 'لم يتم العثور على جداول أو بيانات قابلة للقراءة في هذا الملف.'),
+          'error'
+        );
         return;
       }
       const detected: Record<string, ExcelImportTarget | 'ignore'> = {};
@@ -166,10 +169,16 @@ export function ExcelImportModal() {
       setSheetOverrides({});
       setSheetName(findBestSheetForTarget(wb.workbook, target));
       setPreviewFilter('changes');
-
-      // If opened in single mode with a multi-sheet file and user's sheet didn't match but others did, keep chosen sheet easy to switch
-    } catch {
-      showToast(t('Could not read Excel/CSV file.', 'تعذر قراءة ملف الإكسل أو CSV.'), 'error');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      showToast(
+        msg ||
+          t(
+            'Could not read file. Supported: Excel (.xlsx/.xls/.csv), Word (.docx), and PDF (.pdf).',
+            'تعذر قراءة الملف. الصيغ المدعومة: إكسل وCSV ووورد (.docx) وPDF.'
+          ),
+        'error'
+      );
     } finally {
       setReadingFile(false);
     }
@@ -268,10 +277,10 @@ export function ExcelImportModal() {
     <Modal
       open={open}
       onClose={() => !busy && setOpen(false)}
-      title={t('Smart Excel / CSV Sync', 'مزامنة ذكية من ملف إكسل / CSV')}
+      title={t('Smart File Import (Excel, Word & PDF)', 'استيراد ذكي للملفات (إكسل، وورد، PDF)')}
       subtitle={t(
-        'Upload your Excel file to check what is new, missing, or changed — then update the software automatically.',
-        'ارفع ملف الإكسل ليتم فحص السجلات الجديدة والناقصة والمعدّلة وتحديث البرنامج تلقائياً.'
+        'Upload Excel (.xlsx/.xls/.csv), Word (.docx), or PDF files to extract data, match existing records, and insert updates automatically.',
+        'ارفع ملفات إكسل أو CSV أو وورد (.docx) أو PDF لاستخراج البيانات ومطابقة السجلات وإدخال التحديثات تلقائياً.'
       )}
       maxWidth="3xl"
     >
@@ -404,7 +413,7 @@ export function ExcelImportModal() {
           <input
             ref={fileRef}
             type="file"
-            accept=".xlsx,.xls,.csv"
+            accept={IMPORT_ACCEPT}
             className="hidden"
             onChange={(e) => {
               void handleFile(e.target.files?.[0]);
@@ -419,12 +428,15 @@ export function ExcelImportModal() {
           <div className="text-xs font-semibold text-slate-900 mt-2">
             {fileName
               ? fileName
-              : t('Click to choose or drag your Excel / CSV file here', 'اضغط لاختيار ملف إكسل / CSV أو اسحبه إلى هنا')}
+              : t(
+                  'Click to choose or drag Excel, CSV, Word (.docx), or PDF here',
+                  'اضغط لاختيار ملف إكسل أو CSV أو وورد (.docx) أو PDF أو اسحبه إلى هنا'
+                )}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
             {t(
-              'Automatically skips title rows, reads Arabic & English headers, and ignores blank cells so existing data stays safe.',
-              'يتخطى صفوف العناوين تلقائياً، ويدعم العربية والإنجليزية، ولا يمسح البيانات الحالية بالخلايا الفارغة.'
+              'Extracts tables and text offline, reads Arabic & English headers, and keeps existing data safe.',
+              'يستخرج الجداول والنصوص بدون إنترنت، ويدعم العربية والإنجليزية، ويحافظ على البيانات الحالية.'
             )}
           </div>
         </div>

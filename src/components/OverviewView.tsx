@@ -17,6 +17,7 @@ import { useWorkspace } from '../context/WorkspaceContext';
 import type { NavSection } from '../types/domain';
 import { formatDateDisplay, formatSARInt } from '../utils/formatters';
 import { trCity, trCurrency, trIssueText } from '../utils/i18n';
+import { MonthlyHistoryCard } from './MonthlyHistoryCard';
 
 interface OverviewViewProps {
   onNavigate: (section: NavSection) => void;
@@ -468,6 +469,9 @@ export function OverviewView({ onNavigate }: OverviewViewProps) {
           </div>
         </div>
       </div>
+
+      {/* Every Month Details & History */}
+      <MonthlyHistoryCard onSelectMonth={() => onNavigate('closing')} defaultExpanded={false} />
     </div>
   );
 }

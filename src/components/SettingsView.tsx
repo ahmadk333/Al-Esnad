@@ -1,19 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   ImagePlus,
   KeyRound,
+  Loader2,
+  Mail,
   Palette,
   Printer,
   RefreshCw,
   RotateCcw,
+  Save,
   ShieldCheck,
+  Trash2,
   Type,
   Upload,
 } from 'lucide-react';
+import { useDesktopUpdate } from '../context/DesktopUpdateContext';
 import { useLanguage } from '../context/LanguageContext';
-import { useWorkspace } from '../context/WorkspaceContext';
+import {
+  matchesDateFilter,
+  useWorkspace,
+  type DataCleanupTarget,
+  type DataFilterMode,
+} from '../context/WorkspaceContext';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import type {
   CompanySettings,
@@ -39,30 +49,76 @@ export function SettingsView() {
   const {
     user,
     settings,
+    trips,
+    vouchers,
+    invoices,
+    driverPenalties,
+    carPenalties,
+    fleetIssues,
+    customerCars,
+    attendance,
     saveSettings,
     updateUserProfileName,
     changePassword,
+    changeEmail,
     sendPasswordReset,
     resendVerification,
     refreshUser,
     openAuthModal,
     exportBackupJson,
     importBackupJson,
+    deleteDataByFilter,
     resetToSeedDefaults,
     showToast,
   } = useWorkspace();
 
+  const {
+    isDesktopApp,
+    installedVersion,
+    payload: updatePayload,
+    startingDownload,
+    checking: checkingUpdates,
+    checkForUpdates,
+    downloadAndInstallUpdate,
+    installUpdate,
+  } = useDesktopUpdate();
+
   const { isAr, t } = useLanguage();
   const isOnline = useOnlineStatus();
   const [form, setForm] = useState<CompanySettings>(settings);
+  const [appearanceSaved, setAppearanceSaved] = useState(false);
   const [displayName, setDisplayName] = useState(user?.displayName ?? '');
+
+  // Password change state
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Email change state
+  const [emailPassword, setEmailPassword] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [emailBusy, setEmailBusy] = useState(false);
+  const [emailMsg, setEmailMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Data cleanup by date / month / year state
+  const [cleanupMode, setCleanupMode] = useState<DataFilterMode>('month');
+  const [cleanupValue, setCleanupValue] = useState(() => new Date().toISOString().slice(0, 7));
+  const [cleanupTargets, setCleanupTargets] = useState<Record<DataCleanupTarget, boolean>>({
+    trips: true,
+    vouchers: true,
+    invoices: false,
+    driverPenalties: true,
+    carPenalties: true,
+    fleetIssues: true,
+    customerCars: false,
+    attendance: true,
+  });
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+
   const [confirmReset, setConfirmReset] = useState(false);
-  const [desktopVersion, setDesktopVersion] = useState<string>('');
 
   const logoInputRef = useRef<HTMLInputElement>(null);
   const backupInputRef = useRef<HTMLInputElement>(null);
@@ -75,23 +131,77 @@ export function SettingsView() {
     setDisplayName(user?.displayName ?? '');
   }, [user]);
 
-  useEffect(() => {
-    const getVersion = window.alEsnadDesktop?.getAppVersion;
-    if (!getVersion) return;
-    void getVersion().then((v) => setDesktopVersion(v)).catch(() => {});
-  }, []);
+  const handleCleanupModeChange = (nextMode: DataFilterMode) => {
+    setCleanupMode(nextMode);
+    setConfirmCleanup(false);
+    const today = new Date().toISOString();
+    if (nextMode === 'date') setCleanupValue(today.slice(0, 10));
+    else if (nextMode === 'month') setCleanupValue(today.slice(0, 7));
+    else setCleanupValue(today.slice(0, 4));
+  };
+
+  const cleanupCounts = useMemo(() => {
+    const val = cleanupValue.trim();
+    const counts: Record<DataCleanupTarget, number> = {
+      trips: trips.filter((x) => matchesDateFilter(x.departureDate || x.deliveryDate, cleanupMode, val)).length,
+      vouchers: vouchers.filter((x) => matchesDateFilter(x.date || x.monthKey, cleanupMode, val)).length,
+      invoices: invoices.filter((x) => matchesDateFilter(x.issueDate, cleanupMode, val)).length,
+      driverPenalties: driverPenalties.filter((x) => matchesDateFilter(x.date, cleanupMode, val)).length,
+      carPenalties: carPenalties.filter((x) => matchesDateFilter(x.date || x.batchDate, cleanupMode, val)).length,
+      fleetIssues: fleetIssues.filter((x) => matchesDateFilter(x.date, cleanupMode, val)).length,
+      customerCars: customerCars.filter((x) =>
+        matchesDateFilter(x.listDate || x.dateReceived || x.dateDelivered, cleanupMode, val)
+      ).length,
+      attendance: attendance.reduce((acc, sheet) => {
+        if (cleanupMode === 'date') {
+          if (sheet.monthKey !== val.slice(0, 7)) return acc;
+          const dayKey = String(Number(val.slice(8, 10)));
+          const dayCount = Object.values(sheet.records).filter((rec) => rec && dayKey in rec).length;
+          return acc + dayCount;
+        }
+        return acc + (matchesDateFilter(sheet.monthKey, cleanupMode, val) ? 1 : 0);
+      }, 0),
+    };
+    const totalSelected = (Object.keys(counts) as DataCleanupTarget[]).reduce(
+      (sum, k) => sum + (cleanupTargets[k] ? counts[k] : 0),
+      0
+    );
+    return { counts, totalSelected };
+  }, [
+    cleanupMode,
+    cleanupValue,
+    cleanupTargets,
+    trips,
+    vouchers,
+    invoices,
+    driverPenalties,
+    carPenalties,
+    fleetIssues,
+    customerCars,
+    attendance,
+  ]);
 
   const previewAppearance = <K extends keyof CompanySettings>(key: K, value: CompanySettings[K]) => {
     const next = { ...form, [key]: value };
     setForm(next);
+    setAppearanceSaved(false);
     applyAppearanceSettings(next);
   };
 
   const updateAppearance = <K extends keyof CompanySettings>(key: K, value: CompanySettings[K]) => {
     const next = { ...form, [key]: value };
     setForm(next);
+    setAppearanceSaved(false);
     applyAppearanceSettings(next);
     void saveSettings(next, { silent: true });
+  };
+
+  const handleSaveAppearance = async () => {
+    applyAppearanceSettings(form);
+    await saveSettings(form, { silent: true });
+    setAppearanceSaved(true);
+    showToast(t('Appearance, colors & font settings saved.', 'تم حفظ إعدادات المظهر والألوان والخط.'));
+    setTimeout(() => setAppearanceSaved(false), 3000);
   };
 
   const resetAppearance = () => {
@@ -106,6 +216,7 @@ export function SettingsView() {
       paperSize: DEFAULT_COMPANY_SETTINGS.paperSize,
     };
     setForm(next);
+    setAppearanceSaved(false);
     applyAppearanceSettings(next);
     void saveSettings(next);
   };
@@ -170,6 +281,49 @@ export function SettingsView() {
       setPwMsg({ type: 'err', text: err instanceof Error ? err.message : t('Could not change password.', 'تعذر تغيير كلمة المرور.') });
     } finally {
       setPwBusy(false);
+    }
+  };
+
+  const handleEmailChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setEmailMsg(null);
+    const trimmed = newEmail.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setEmailMsg({ type: 'err', text: t('Please enter a valid email address.', 'يرجى إدخال بريد إلكتروني صحيح.') });
+      return;
+    }
+    setEmailBusy(true);
+    try {
+      await changeEmail(emailPassword, trimmed);
+      setEmailPassword('');
+      setNewEmail('');
+      setEmailMsg({
+        type: 'ok',
+        text: t(
+          `Confirmation link sent to ${trimmed}. Click it to finalize the email change.`,
+          `تم إرسال رابط التأكيد إلى ${trimmed}. اضغط عليه لإتمام تغيير البريد الإلكتروني.`
+        ),
+      });
+    } catch (err) {
+      setEmailMsg({ type: 'err', text: err instanceof Error ? err.message : t('Could not change email.', 'تعذر تغيير البريد الإلكتروني.') });
+    } finally {
+      setEmailBusy(false);
+    }
+  };
+
+  const handleRunCleanup = async () => {
+    const selectedTargets = (Object.keys(cleanupTargets) as DataCleanupTarget[]).filter((k) => cleanupTargets[k]);
+    if (selectedTargets.length === 0) return;
+    setCleanupBusy(true);
+    try {
+      await deleteDataByFilter({
+        mode: cleanupMode,
+        value: cleanupValue,
+        targets: selectedTargets,
+      });
+      setConfirmCleanup(false);
+    } finally {
+      setCleanupBusy(false);
     }
   };
 
@@ -603,6 +757,27 @@ export function SettingsView() {
             </div>
           </div>
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
+          <span className="text-xs text-slate-500">
+            {appearanceSaved ? (
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {t('Appearance settings saved', 'تم حفظ إعدادات المظهر')}
+              </span>
+            ) : (
+              t('Preview updates live. Click Save to confirm.', 'يظهر التغيير مباشرة، اضغط حفظ لتأكيده.')
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleSaveAppearance()}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white app-accent-bg hover:opacity-90 rounded-lg cursor-pointer"
+          >
+            <Save className="w-3.5 h-3.5" />
+            {t('Save Appearance Settings', 'حفظ إعدادات المظهر')}
+          </button>
+        </div>
       </div>
 
       {/* Account & Password Security */}
@@ -685,71 +860,128 @@ export function SettingsView() {
             </div>
 
             {isPasswordProvider ? (
-              <form onSubmit={handlePasswordChange} className="space-y-3 max-w-md">
-                <h3 className="text-xs font-semibold text-slate-800">{t('Change Password', 'تغيير كلمة المرور')}</h3>
-                {pwMsg && (
-                  <div
-                    className={`px-3 py-2 text-xs rounded-lg border ${
-                      pwMsg.type === 'ok'
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                        : 'bg-red-50 border-red-200 text-red-700'
-                    }`}
-                  >
-                    {pwMsg.text}
-                  </div>
-                )}
-                <input
-                  required
-                  type="password"
-                  autoComplete="current-password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder={t('Current password', 'كلمة المرور الحالية')}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
-                <input
-                  required
-                  type="password"
-                  autoComplete="new-password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder={t('New password (min 6 characters)', 'كلمة المرور الجديدة (6 أحرف على الأقل)')}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
-                <input
-                  required
-                  type="password"
-                  autoComplete="new-password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder={t('Confirm new password', 'تأكيد كلمة المرور الجديدة')}
-                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
-                />
-                <div className="flex items-center gap-3">
-                  <button
-                    type="submit"
-                    disabled={pwBusy}
-                    className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-60"
-                  >
-                    {pwBusy ? t('Updating...', 'جارٍ التحديث...') : t('Update Password', 'تحديث كلمة المرور')}
-                  </button>
-                  {user.email && (
-                    <button
-                      type="button"
-                      onClick={() => void sendPasswordReset(user.email as string)}
-                      className="text-xs text-[#A17A28] hover:underline cursor-pointer"
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-2">
+                <form onSubmit={handlePasswordChange} className="space-y-3 border border-slate-200 rounded-lg p-4">
+                  <h3 className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-[#A17A28]" />
+                    {t('Change Password', 'تغيير كلمة المرور')}
+                  </h3>
+                  {pwMsg && (
+                    <div
+                      className={`px-3 py-2 text-xs rounded-lg border ${
+                        pwMsg.type === 'ok'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
                     >
-                      {t('Send reset email instead', 'إرسال رابط إعادة التعيين بدلاً من ذلك')}
-                    </button>
+                      {pwMsg.text}
+                    </div>
                   )}
-                </div>
-              </form>
+                  <input
+                    required
+                    type="password"
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder={t('Current password', 'كلمة المرور الحالية')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                  <input
+                    required
+                    type="password"
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder={t('New password (min 6 characters)', 'كلمة المرور الجديدة (6 أحرف على الأقل)')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                  <input
+                    required
+                    type="password"
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder={t('Confirm new password', 'تأكيد كلمة المرور الجديدة')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="submit"
+                      disabled={pwBusy}
+                      className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {pwBusy ? t('Updating...', 'جارٍ التحديث...') : t('Update Password', 'تحديث كلمة المرور')}
+                    </button>
+                    {user.email && (
+                      <button
+                        type="button"
+                        onClick={() => void sendPasswordReset(user.email as string)}
+                        className="text-xs text-[#A17A28] hover:underline cursor-pointer"
+                      >
+                        {t('Send reset email', 'إرسال رابط إعادة تعيين')}
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                <form onSubmit={handleEmailChange} className="space-y-3 border border-slate-200 rounded-lg p-4">
+                  <h3 className="text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-[#A17A28]" />
+                    {t('Change Sign-In Email', 'تغيير البريد الإلكتروني')}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {t(
+                      'For security, confirm your current password. A verification link will be sent to your new email.',
+                      'لأمان الحساب، أدخل كلمة المرور الحالية. سيتم إرسال رابط تأكيد للبريد الجديد.'
+                    )}
+                  </p>
+                  {emailMsg && (
+                    <div
+                      className={`px-3 py-2 text-xs rounded-lg border ${
+                        emailMsg.type === 'ok'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-red-50 border-red-200 text-red-700'
+                      }`}
+                    >
+                      {emailMsg.text}
+                    </div>
+                  )}
+                  <input
+                    required
+                    type="password"
+                    autoComplete="current-password"
+                    value={emailPassword}
+                    onChange={(e) => setEmailPassword(e.target.value)}
+                    placeholder={t('Current password', 'كلمة المرور الحالية')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg"
+                  />
+                  <input
+                    required
+                    dir="ltr"
+                    type="email"
+                    autoComplete="email"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder={t('New email address', 'البريد الإلكتروني الجديد')}
+                    className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg text-left"
+                  />
+                  <div className="pt-1">
+                    <button
+                      type="submit"
+                      disabled={emailBusy}
+                      className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {emailBusy ? t('Sending link...', 'جارٍ إرسال الرابط...') : t('Update Email', 'تحديث البريد الإلكتروني')}
+                    </button>
+                  </div>
+                </form>
+              </div>
             ) : (
               <div className="text-xs text-slate-600 flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-slate-400 shrink-0" />
                 {t(
-                  'Signed in with Google. Manage your password directly in your Google Account settings.',
-                  'تم تسجيل الدخول عبر Google. يمكنك إدارة كلمة المرور مباشرة من إعدادات حساب Google.'
+                  'Signed in with Google. Manage your email and password directly in your Google Account settings.',
+                  'تم تسجيل الدخول عبر Google. يمكنك إدارة البريد الإلكتروني وكلمة المرور مباشرة من إعدادات حساب Google.'
                 )}
               </div>
             )}
@@ -805,7 +1037,7 @@ export function SettingsView() {
             className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#A17A28] bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-lg cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            {t('Import Excel / CSV', 'استيراد من إكسل / CSV')}
+            {t('Import Excel / Word / PDF', 'استيراد إكسل / وورد / PDF')}
           </button>
 
           {!confirmReset ? (
@@ -841,28 +1073,315 @@ export function SettingsView() {
           )}
         </div>
 
-        {window.alEsnadDesktop?.isDesktopApp && window.alEsnadDesktop.checkForUpdates && (
-          <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+        {/* Remove Data by Date / Month / Year */}
+        <div className="pt-5 border-t border-slate-100 space-y-3">
+          <div className="flex items-start gap-2">
+            <Trash2 className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-xs font-semibold text-slate-900">
+                {t('Remove Data by Date, Month or Year', 'حذف البيانات حسب التاريخ أو الشهر أو السنة')}
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                {t(
+                  'Clean up old records for a specific day, month, or year. Download a backup first if you want to keep a copy.',
+                  'احذف السجلات القديمة ليوم أو شهر أو سنة محددة. يُنصح بتنزيل نسخة احتياطية أولاً.'
+                )}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3.5">
+            <div>
+              <span className="text-[11px] font-medium text-slate-600 block mb-1">{t('Remove By', 'الحذف حسب')}</span>
+              <div className="inline-flex p-0.5 bg-white border border-slate-200 rounded-lg">
+                {(
+                  [
+                    { id: 'date', label: t('Date', 'تاريخ') },
+                    { id: 'month', label: t('Month', 'شهر') },
+                    { id: 'year', label: t('Year', 'سنة') },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleCleanupModeChange(opt.id)}
+                    className={`px-3 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                      cleanupMode === opt.id ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="block">
+              <span className="text-[11px] font-medium text-slate-600 block mb-1">
+                {cleanupMode === 'date'
+                  ? t('Select Date', 'اختر التاريخ')
+                  : cleanupMode === 'month'
+                    ? t('Select Month', 'اختر الشهر')
+                    : t('Enter Year', 'أدخل السنة')}
+              </span>
+              {cleanupMode === 'date' ? (
+                <input
+                  type="date"
+                  value={cleanupValue}
+                  onChange={(e) => {
+                    setCleanupValue(e.target.value);
+                    setConfirmCleanup(false);
+                  }}
+                  className="px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                />
+              ) : cleanupMode === 'month' ? (
+                <input
+                  type="month"
+                  value={cleanupValue}
+                  onChange={(e) => {
+                    setCleanupValue(e.target.value);
+                    setConfirmCleanup(false);
+                  }}
+                  className="px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                />
+              ) : (
+                <input
+                  type="number"
+                  min={2000}
+                  max={2100}
+                  value={cleanupValue}
+                  onChange={(e) => {
+                    setCleanupValue(e.target.value.slice(0, 4));
+                    setConfirmCleanup(false);
+                  }}
+                  className="w-28 px-3 py-1.5 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                />
+              )}
+            </label>
+
+            <div className="text-xs text-slate-600 ms-auto">
+              {t('Matching records:', 'السجلات المطابقة:')}{' '}
+              <strong className={`font-mono ${cleanupCounts.totalSelected > 0 ? 'text-red-700' : 'text-slate-900'}`}>
+                {cleanupCounts.totalSelected}
+              </strong>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            {(
+              [
+                { id: 'trips', label: t('Trips Log', 'الرحلات') },
+                { id: 'vouchers', label: t('Vouchers / Cash', 'أوامر الصرف') },
+                { id: 'invoices', label: t('Invoices', 'الفواتير') },
+                { id: 'driverPenalties', label: t('Driver Penalties', 'مخالفات السائقين') },
+                { id: 'carPenalties', label: t('Car Fines', 'المخالفات المرورية') },
+                { id: 'fleetIssues', label: t('Fleet Issues', 'أعطال الأسطول') },
+                { id: 'customerCars', label: t('Customer Cars', 'سيارات العملاء') },
+                { id: 'attendance', label: t('Attendance', 'الحضور') },
+              ] as Array<{ id: DataCleanupTarget; label: string }>
+            ).map((item) => (
+              <label
+                key={item.id}
+                className="flex items-center justify-between gap-2 px-3 py-2 bg-white border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <input
+                    type="checkbox"
+                    checked={cleanupTargets[item.id]}
+                    onChange={(e) => {
+                      setCleanupTargets((prev) => ({ ...prev, [item.id]: e.target.checked }));
+                      setConfirmCleanup(false);
+                    }}
+                    className="rounded border-slate-300 text-slate-900"
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                <span className="font-mono text-[11px] text-slate-500 shrink-0">{cleanupCounts.counts[item.id]}</span>
+              </label>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={exportBackupJson}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {t('Backup First (.json)', 'نسخ احتياطي أولاً (.json)')}
+            </button>
+
+            {!confirmCleanup ? (
+              <button
+                type="button"
+                disabled={cleanupCounts.totalSelected === 0}
+                onClick={() => setConfirmCleanup(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg cursor-pointer disabled:opacity-40"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {t(
+                  `Remove ${cleanupCounts.totalSelected} Record(s)`,
+                  `حذف ${cleanupCounts.totalSelected} سجل`
+                )}
+              </button>
+            ) : (
+              <div className="inline-flex flex-wrap items-center gap-2 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 text-xs">
+                <span className="text-red-800 font-medium">
+                  {t(
+                    `Delete ${cleanupCounts.totalSelected} record(s) for ${cleanupValue}?`,
+                    `تأكيد حذف ${cleanupCounts.totalSelected} سجل للفترة ${cleanupValue}؟`
+                  )}
+                </span>
+                <button
+                  type="button"
+                  disabled={cleanupBusy}
+                  onClick={() => void handleRunCleanup()}
+                  className="px-2.5 py-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer disabled:opacity-60"
+                >
+                  {cleanupBusy ? t('Deleting...', 'جارٍ الحذف...') : t('Confirm Delete', 'تأكيد الحذف')}
+                </button>
+                <button
+                  type="button"
+                  disabled={cleanupBusy}
+                  onClick={() => setConfirmCleanup(false)}
+                  className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-md cursor-pointer"
+                >
+                  {t('Cancel', 'إلغاء')}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Desktop Software Updates */}
+        <div className="pt-5 border-t border-slate-100 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="text-xs font-semibold text-slate-900">
                 {t('Desktop Software Updates', 'تحديثات برنامج الكمبيوتر')}
               </div>
               <div className="text-xs text-slate-500 mt-0.5">
-                {desktopVersion
-                  ? t(`Installed version: v${desktopVersion}`, `الإصدار المثبّت: v${desktopVersion}`)
-                  : t('Checks online for newer versions automatically.', 'يتحقق تلقائياً من وجود إصدارات أحدث عند الاتصال بالإنترنت.')}
+                {isDesktopApp
+                  ? installedVersion
+                    ? t(`Installed version: v${installedVersion}`, `الإصدار المثبّت: v${installedVersion}`)
+                    : t(
+                        'Checks online for newer versions and restarts silently in place without reinstalling.',
+                        'يتحقق من التحديثات ويعيد التشغيل بصمت وتطبيق التحديث مباشرة دون إعادة تثبيت.'
+                      )
+                  : t(
+                      'Web version is always up to date. In the Windows desktop app, updates download and restart automatically here.',
+                      'نسخة الويب محدّثة دائماً. في برنامج ويندوز يتم تنزيل التحديثات وإعادة التشغيل تلقائياً من هنا.'
+                    )}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => void window.alEsnadDesktop?.checkForUpdates?.()}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              {t('Check for Updates', 'التحقق من التحديثات')}
-            </button>
+
+            {isDesktopApp && (
+              <div className="flex flex-wrap items-center gap-2">
+                {updatePayload?.status === 'available' && (
+                  <button
+                    type="button"
+                    disabled={startingDownload}
+                    onClick={() => void downloadAndInstallUpdate()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-[#A17A28] hover:bg-[#B88E34] rounded-lg cursor-pointer disabled:opacity-60"
+                  >
+                    {startingDownload ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {t(
+                      `Update & Restart${updatePayload.version ? ` (v${updatePayload.version})` : ''}`,
+                      `تحديث وإعادة التشغيل${updatePayload.version ? ` (v${updatePayload.version})` : ''}`
+                    )}
+                  </button>
+                )}
+                {updatePayload?.status === 'downloaded' && (
+                  <button
+                    type="button"
+                    onClick={() => void installUpdate()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    {t('Restart & Apply', 'إعادة التشغيل والتطبيق')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingUpdates || updatePayload?.status === 'downloading' || updatePayload?.status === 'installing'}
+                  onClick={() => void checkForUpdates()}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                  {checkingUpdates
+                    ? t('Checking...', 'جارٍ التحقق...')
+                    : t('Check for Updates', 'التحقق من التحديثات')}
+                </button>
+              </div>
+            )}
           </div>
-        )}
+
+          {isDesktopApp && updatePayload && (
+            <div className="bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5 text-xs space-y-2">
+              {updatePayload.status === 'checking' && (
+                <div className="flex items-center gap-2 text-slate-700">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#A17A28]" />
+                  {t('Checking GitHub Releases for a newer version...', 'جارٍ البحث عن إصدار جديد...')}
+                </div>
+              )}
+              {updatePayload.status === 'available' && (
+                <div className="text-amber-800 font-medium">
+                  {t(
+                    `New version v${updatePayload.version || ''} is available. Click Update & Restart — it updates in place and keeps you signed in.`,
+                    `يتوفر إصدار جديد v${updatePayload.version || ''}. اضغط تحديث وإعادة التشغيل للتحديث المباشر مع بقائك مسجلاً للدخول.`
+                  )}
+                </div>
+              )}
+              {updatePayload.status === 'downloading' && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-slate-800 font-medium">
+                    <span>{t('Downloading update...', 'جارٍ تنزيل التحديث...')}</span>
+                    <span className="font-mono">{updatePayload.percent ?? 0}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#A17A28] transition-all duration-200"
+                      style={{ width: `${Math.min(100, Math.max(2, updatePayload.percent ?? 0))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {updatePayload.status === 'installing' && (
+                <div className="flex items-center gap-2 text-emerald-700 font-medium">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {t('Applying update and restarting automatically...', 'جارٍ تطبيق التحديث وإعادة التشغيل تلقائياً...')}
+                </div>
+              )}
+              {updatePayload.status === 'downloaded' && (
+                <div className="text-emerald-700 font-medium">
+                  {t(
+                    `Update v${updatePayload.version || ''} downloaded and ready. Click Restart & Apply.`,
+                    `تم تنزيل التحديث v${updatePayload.version || ''}. اضغط إعادة التشغيل والتطبيق.`
+                  )}
+                </div>
+              )}
+              {updatePayload.status === 'not-available' && (
+                <div className="flex items-center gap-2 text-emerald-700 font-medium">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  {t('You are running the latest version.', 'أنت تستخدم أحدث إصدار حالياً.')}
+                </div>
+              )}
+              {updatePayload.status === 'error' && (
+                <div className="text-red-700">
+                  {updatePayload.message || t('Update check failed.', 'تعذر التحقق من التحديثات.')}
+                </div>
+              )}
+              {updatePayload.status === 'unconfigured' && (
+                <div className="text-slate-600">
+                  {t('Auto-update feed is not configured in this build.', 'مصدر التحديث غير مضبوط في هذه النسخة.')}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
