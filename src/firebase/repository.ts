@@ -128,17 +128,17 @@ export async function loadAllWorkspaceData(workspaceId: string, ownerId: string)
     invoices,
     settingsSnap,
   ] = await Promise.all([
-    listOwned<Driver>(workspaceId, 'drivers', ownerId, 200),
-    listOwned<Trip>(workspaceId, 'trips', ownerId, 500),
-    listOwned<Employee>(workspaceId, 'employees', ownerId, 100),
-    listOwned<AttendanceSheet>(workspaceId, 'attendance', ownerId, 36),
-    listOwned<Voucher>(workspaceId, 'vouchers', ownerId, 300),
-    listOwned<DriverPenalty>(workspaceId, 'driverPenalties', ownerId, 400),
-    listOwned<CarPenalty>(workspaceId, 'carPenalties', ownerId, 500),
-    listOwned<FleetIssue>(workspaceId, 'fleetIssues', ownerId, 200),
-    listOwned<CustomerCar>(workspaceId, 'customerCars', ownerId, 300),
-    listOwned<Omit<Quotation, 'items'>>(workspaceId, 'quotations', ownerId, 50),
-    listOwned<Invoice>(workspaceId, 'invoices', ownerId, 300),
+    listOwned<Driver>(workspaceId, 'drivers', ownerId, 2000),
+    listOwned<Trip>(workspaceId, 'trips', ownerId, 5000),
+    listOwned<Employee>(workspaceId, 'employees', ownerId, 1000),
+    listOwned<AttendanceSheet>(workspaceId, 'attendance', ownerId, 240),
+    listOwned<Voucher>(workspaceId, 'vouchers', ownerId, 5000),
+    listOwned<DriverPenalty>(workspaceId, 'driverPenalties', ownerId, 5000),
+    listOwned<CarPenalty>(workspaceId, 'carPenalties', ownerId, 5000),
+    listOwned<FleetIssue>(workspaceId, 'fleetIssues', ownerId, 2000),
+    listOwned<CustomerCar>(workspaceId, 'customerCars', ownerId, 5000),
+    listOwned<Omit<Quotation, 'items'>>(workspaceId, 'quotations', ownerId, 500),
+    listOwned<Invoice>(workspaceId, 'invoices', ownerId, 5000),
     getDoc(doc(db, 'workspaces', workspaceId, 'settings', 'company')).catch(() => null),
   ]);
 
@@ -191,7 +191,7 @@ export async function loadAllWorkspaceData(workspaceId: string, ownerId: string)
         const iq = query(
           collection(db, 'workspaces', workspaceId, 'quotations', qDoc.id, 'items'),
           where('ownerId', '==', ownerId),
-          limit(200)
+          limit(1000)
         );
         const snap = await getDocs(iq);
         const items: QuotationItem[] = snap.docs
@@ -548,12 +548,15 @@ export async function upsertQuotationWithItems(
     } else {
       await updateDoc(qRef, quotationPayload(quote, ownerId, false));
     }
-    const batch = writeBatch(db);
-    for (const item of quote.items) {
-      const iRef = doc(db, 'workspaces', workspaceId, 'quotations', quote.id, 'items', item.id);
-      batch.set(iRef, quotationItemPayload(item, ownerId, true));
+    const chunkSize = 200;
+    for (let i = 0; i < quote.items.length; i += chunkSize) {
+      const batch = writeBatch(db);
+      for (const item of quote.items.slice(i, i + chunkSize)) {
+        const iRef = doc(db, 'workspaces', workspaceId, 'quotations', quote.id, 'items', item.id);
+        batch.set(iRef, quotationItemPayload(item, ownerId, true));
+      }
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, isCreate ? OperationType.CREATE : OperationType.UPDATE, path);
   }
@@ -647,20 +650,27 @@ export async function importSeedToFirestore(
     'Quotations'
   );
 
-  const qItemBatch = writeBatch(db);
-  onProgress?.('Quotation Items');
+  const allQuoteItems: Array<{ qId: string; item: QuotationItem }> = [];
   for (const q of data.quotations) {
     for (const item of q.items) {
+      allQuoteItems.push({ qId: q.id, item });
+    }
+  }
+  const qChunkSize = 200;
+  for (let i = 0; i < allQuoteItems.length; i += qChunkSize) {
+    onProgress?.(`Quotation Items (${Math.min(i + qChunkSize, allQuoteItems.length)}/${allQuoteItems.length})`);
+    const qItemBatch = writeBatch(db);
+    for (const { qId, item } of allQuoteItems.slice(i, i + qChunkSize)) {
       qItemBatch.set(
-        doc(db, 'workspaces', workspaceId, 'quotations', q.id, 'items', item.id),
+        doc(db, 'workspaces', workspaceId, 'quotations', qId, 'items', item.id),
         quotationItemPayload(item, ownerId, true)
       );
     }
-  }
-  try {
-    await qItemBatch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, wsPath(workspaceId, 'quotations/items'));
+    try {
+      await qItemBatch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, wsPath(workspaceId, 'quotations/items'));
+    }
   }
 
   if (data.invoices.length > 0) {

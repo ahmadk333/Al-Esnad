@@ -118,6 +118,9 @@ export function ExcelImportModal() {
   const [sheetTargets, setSheetTargets] = useState<Record<string, ExcelImportTarget | 'ignore'>>({});
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, SheetColumnOverride>>({});
   const [updateMode, setUpdateMode] = useState<ImportUpdateMode>('update-and-fill');
+  const [autoCreateMissingDrivers, setAutoCreateMissingDrivers] = useState(true);
+  const [allowMultiplePerPlate, setAllowMultiplePerPlate] = useState(true);
+  const [showAllRows, setShowAllRows] = useState(false);
   const [attendanceMonth, setAttendanceMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('changes');
   const [busy, setBusy] = useState(false);
@@ -139,6 +142,7 @@ export function ExcelImportModal() {
       setSheetTargets({});
       setSheetOverrides({});
       setPreviewFilter('changes');
+      setShowAllRows(false);
       setOpen(true);
     };
     window.addEventListener(EXCEL_IMPORT_EVENT, handler);
@@ -169,6 +173,7 @@ export function ExcelImportModal() {
       setSheetOverrides({});
       setSheetName(findBestSheetForTarget(wb.workbook, target));
       setPreviewFilter('changes');
+      setShowAllRows(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       showToast(
@@ -205,8 +210,10 @@ export function ExcelImportModal() {
       updateMode,
       attendanceMonthKey: attendanceMonth,
       sheetOverrides,
+      autoCreateMissingDrivers,
+      allowMultiplePerPlate,
     });
-  }, [parsed, mode, sheetName, target, snapshot, updateMode, attendanceMonth, sheetOverrides]);
+  }, [parsed, mode, sheetName, target, snapshot, updateMode, attendanceMonth, sheetOverrides, autoCreateMissingDrivers, allowMultiplePerPlate]);
 
   const workbookPlan = useMemo(() => {
     if (!parsed || mode !== 'auto') return null;
@@ -214,8 +221,10 @@ export function ExcelImportModal() {
       updateMode,
       attendanceMonthKey: attendanceMonth,
       sheetOverrides,
+      autoCreateMissingDrivers,
+      allowMultiplePerPlate,
     });
-  }, [parsed, mode, sheetTargets, snapshot, updateMode, attendanceMonth, sheetOverrides]);
+  }, [parsed, mode, sheetTargets, snapshot, updateMode, attendanceMonth, sheetOverrides, autoCreateMissingDrivers, allowMultiplePerPlate]);
 
   const updateOverride = (name: string, patch: Partial<SheetColumnOverride>) => {
     setSheetOverrides((prev) => ({
@@ -391,6 +400,38 @@ export function ExcelImportModal() {
               />
             </label>
           )}
+        </div>
+
+        {/* Full-data capture toggles */}
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoCreateMissingDrivers}
+              onChange={(e) => setAutoCreateMissingDrivers(e.target.checked)}
+              className="rounded border-slate-300 text-slate-900"
+            />
+            <span>
+              {t(
+                'Auto-add missing drivers from Trips & Penalties',
+                'إضافة السائقين المفقودين تلقائياً من الرحلات والمخالفات'
+              )}
+            </span>
+          </label>
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={allowMultiplePerPlate}
+              onChange={(e) => setAllowMultiplePerPlate(e.target.checked)}
+              className="rounded border-slate-300 text-slate-900"
+            />
+            <span>
+              {t(
+                'Keep multiple car rows per plate when dates or routes differ',
+                'الاحتفاظ بجميع حركات السيارة لنفس اللوحة عند اختلاف التاريخ أو المسار'
+              )}
+            </span>
+          </label>
         </div>
 
         {/* Expected columns hint in single mode */}
@@ -688,8 +729,19 @@ export function ExcelImportModal() {
                   {t(`Skipped: ${activePlan.counts.skipCount}`, `تم التخطي: ${activePlan.counts.skipCount}`)}
                 </span>
               )}
-              <span className="text-[11px] text-slate-400 ms-auto">
-                {t(`Checked: ${activePlan.rows.length} rows`, `تم فحص: ${activePlan.rows.length} صف`)}
+              {activePlan.autoCreatedDriversCount > 0 && (
+                <span className="px-2.5 py-1 rounded bg-blue-50 border border-blue-200 text-blue-800">
+                  {t(
+                    `+${activePlan.autoCreatedDriversCount} driver(s) auto-added`,
+                    `+${activePlan.autoCreatedDriversCount} سائق مضاف تلقائياً`
+                  )}
+                </span>
+              )}
+              <span className="text-[11px] text-slate-500 ms-auto font-mono">
+                {t(
+                  `File rows: ${activePlan.dataRowsInFile} (accounted: ${activePlan.rows.length})`,
+                  `صفوف الملف: ${activePlan.dataRowsInFile} (المفحوص: ${activePlan.rows.length})`
+                )}
               </span>
             </div>
 
@@ -735,7 +787,7 @@ export function ExcelImportModal() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredRows.slice(0, 120).map((row, idx) => {
+                  {(showAllRows ? filteredRows : filteredRows.slice(0, 120)).map((row, idx) => {
                     const secMeta = TARGET_MAP.get(row.target);
                     return (
                       <tr key={`${row.sheetName ?? ''}-${row.rowNum}-${idx}`}>
@@ -781,11 +833,27 @@ export function ExcelImportModal() {
               </table>
             </div>
             {filteredRows.length > 120 && (
-              <div className="text-[11px] text-slate-500">
-                {t(
-                  `Showing first 120 of ${filteredRows.length} rows. All new and updated rows will be saved.`,
-                  `يتم عرض أول 120 من أصل ${filteredRows.length} صف. سيتم حفظ جميع السجلات الجديدة والمحدّثة.`
-                )}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                <span>
+                  {showAllRows
+                    ? t(
+                        `Showing all ${filteredRows.length} rows.`,
+                        `يتم عرض جميع الصفوف (${filteredRows.length}).`
+                      )
+                    : t(
+                        `Showing first 120 of ${filteredRows.length} rows. All new and updated rows will be saved.`,
+                        `يتم عرض أول 120 من أصل ${filteredRows.length} صف. سيتم حفظ جميع السجلات الجديدة والمحدّثة.`
+                      )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowAllRows((prev) => !prev)}
+                  className="text-xs font-medium text-slate-800 underline hover:text-slate-950 cursor-pointer"
+                >
+                  {showAllRows
+                    ? t('Show first 120', 'عرض أول 120 فقط')
+                    : t(`Show all ${filteredRows.length} rows`, `عرض الكل (${filteredRows.length})`)}
+                </button>
               </div>
             )}
           </div>

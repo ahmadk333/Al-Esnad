@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   Edit2,
+  Eye,
   FileSpreadsheet,
   FileText,
   Printer,
@@ -12,7 +13,16 @@ import {
 } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
-import type { CarPenalty, Driver, DriverPenalty, Employee } from '../types/domain';
+import type {
+  AttendanceCode,
+  CarPenalty,
+  Driver,
+  DriverPenalty,
+  Employee,
+  FleetIssue,
+  Trip,
+  Voucher,
+} from '../types/domain';
 import { downloadClosingExcelTemplate, normPlate } from '../utils/excelImport';
 import { openExcelImport } from '../utils/excelImportEvent';
 import {
@@ -51,14 +61,17 @@ interface AttendanceCounts {
 interface ClosingRow {
   kind: 'employee' | 'driver';
   id: string;
+  codeLabel?: string;
   nameEn: string;
   nameAr?: string;
   roleEn: string;
   roleAr?: string;
   iqamaNo?: string;
   mobile?: string;
+  dateOfBirth?: string;
   branch: string;
   joiningDate?: string;
+  leftDate?: string;
   plateNo?: string;
   plateAr?: string;
   statusLabel?: string;
@@ -70,7 +83,13 @@ interface ClosingRow {
   carryForward: number;
   driverPenalties: DriverPenalty[];
   carPenalties: CarPenalty[];
+  settledDriverPenalties: DriverPenalty[];
+  settledCarPenalties: CarPenalty[];
+  monthTrips: Trip[];
+  monthVouchers: Voucher[];
+  monthFleetIssues: FleetIssue[];
   attendanceCounts?: AttendanceCounts;
+  attendanceDays?: Record<string, AttendanceCode>;
   notes?: string;
   sourceEmployee?: Employee;
   sourceDriver?: Driver;
@@ -86,13 +105,59 @@ function emptyAttendanceCounts(): AttendanceCounts {
   return { P: 0, A: 0, L: 0, S: 0, H: 0, W: 0 };
 }
 
+function normPersonMatch(val: string | undefined): string {
+  return (val ?? '')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+function voucherMatchesPerson(v: Voucher, nameEn: string, nameAr?: string, iqamaNo?: string): boolean {
+  const paidEn = normPersonMatch(v.paidToEn);
+  const paidAr = normPersonMatch(v.paidToAr);
+  const nEn = normPersonMatch(nameEn);
+  const nAr = normPersonMatch(nameAr);
+  const iq = normPersonMatch(iqamaNo);
+  if (nEn && (paidEn === nEn || paidAr === nEn || (nEn.length >= 5 && paidEn.includes(nEn)))) return true;
+  if (nAr && (paidAr === nAr || paidEn === nAr || (nAr.length >= 5 && paidAr.includes(nAr)))) return true;
+  if (iq && iq.length >= 8 && (normPersonMatch(v.notes).includes(iq) || normPersonMatch(v.descriptionEn).includes(iq))) {
+    return true;
+  }
+  return false;
+}
+
+function attendanceCellClass(code: AttendanceCode): string {
+  switch (code) {
+    case 'P':
+      return 'bg-emerald-100 text-emerald-800 border-emerald-300';
+    case 'A':
+      return 'bg-red-100 text-red-800 border-red-300 font-bold';
+    case 'L':
+      return 'bg-amber-100 text-amber-800 border-amber-300';
+    case 'S':
+      return 'bg-sky-100 text-sky-800 border-sky-300';
+    case 'H':
+      return 'bg-purple-100 text-purple-800 border-purple-300';
+    case 'W':
+      return 'bg-slate-200 text-slate-600 border-slate-300';
+    default:
+      return 'bg-white text-slate-300 border-slate-200';
+  }
+}
+
 export function SalaryClosingView() {
   const {
     drivers,
+    trips,
     employees,
     attendance,
+    vouchers,
     driverPenalties,
     carPenalties,
+    fleetIssues,
     settings,
     saveDriver,
     saveEmployee,
@@ -107,6 +172,7 @@ export function SalaryClosingView() {
   const [includeCarFines, setIncludeCarFines] = useState(true);
   const [penaltyScope, setPenaltyScope] = useState<PenaltyScope>('all-open');
   const [includeInactiveDrivers, setIncludeInactiveDrivers] = useState(false);
+  const [showFullMonthDetails, setShowFullMonthDetails] = useState(true);
   const [search, setSearch] = useState('');
   const [slipModal, setSlipModal] = useState<SlipPreviewTarget | null>(null);
   const [editingDriver, setEditingDriver] = useState<Driver | null>(null);
@@ -127,6 +193,26 @@ export function SalaryClosingView() {
     () => attendance.find((a) => a.monthKey === monthKey),
     [attendance, monthKey]
   );
+
+  const monthVouchersAll = useMemo(
+    () => vouchers.filter((v) => v.monthKey === monthKey || (v.date ?? '').startsWith(monthKey)),
+    [vouchers, monthKey]
+  );
+
+  const monthTripsAll = useMemo(
+    () => trips.filter((tr) => (tr.departureDate ?? '').startsWith(monthKey) || (tr.deliveryDate ?? '').startsWith(monthKey)),
+    [trips, monthKey]
+  );
+
+  const monthFleetIssuesAll = useMemo(
+    () => fleetIssues.filter((fi) => (fi.date ?? '').startsWith(monthKey)),
+    [fleetIssues, monthKey]
+  );
+
+  const daysInSelectedMonth = useMemo(() => {
+    const [yr, mo] = monthKey.split('-').map(Number);
+    return yr && mo ? new Date(yr, mo, 0).getDate() : 30;
+  }, [monthKey]);
 
   // Eligible unpaid/outstanding penalties based on selected scope
   const eligibleDriverPenalties = useMemo(() => {
@@ -150,10 +236,60 @@ export function SalaryClosingView() {
     });
   }, [carPenalties, includeCarFines, penaltyScope, monthKey]);
 
-  // Build normalized plate -> driver lookup
+  // Already settled/paid fines recorded in this month (shown for full-month transparency, never double-deducted)
+  const settledDriverPenaltiesMonth = useMemo(
+    () => driverPenalties.filter((p) => p.status !== 'Outstanding' && (p.date ?? '').startsWith(monthKey)),
+    [driverPenalties, monthKey]
+  );
+
+  const settledCarPenaltiesMonth = useMemo(
+    () =>
+      carPenalties.filter(
+        (c) =>
+          c.status !== 'Unpaid' &&
+          ((c.date ?? '').startsWith(monthKey) || (c.batchDate ?? '').startsWith(monthKey))
+      ),
+    [carPenalties, monthKey]
+  );
+
+  // Build set of driver IDs / plates with any activity in the selected month so active Left/Fired drivers aren't hidden
   const driversIncluded = useMemo(() => {
-    return drivers.filter((d) => includeInactiveDrivers || d.status === 'Current');
-  }, [drivers, includeInactiveDrivers]);
+    if (includeInactiveDrivers) return drivers;
+    const activeIds = new Set<string>();
+    const activePlates = new Set<string>();
+    for (const tr of monthTripsAll) activeIds.add(tr.driverId);
+    for (const p of eligibleDriverPenalties) activeIds.add(p.driverId);
+    for (const p of settledDriverPenaltiesMonth) activeIds.add(p.driverId);
+    for (const c of eligibleCarPenalties) {
+      const np = normPlate(c.plateNo);
+      if (np) activePlates.add(np);
+    }
+    for (const c of settledCarPenaltiesMonth) {
+      const np = normPlate(c.plateNo);
+      if (np) activePlates.add(np);
+    }
+    for (const fi of monthFleetIssuesAll) {
+      const np = normPlate(fi.plateNo);
+      if (np) activePlates.add(np);
+    }
+    return drivers.filter((d) => {
+      if (d.status === 'Current') return true;
+      if (activeIds.has(d.id)) return true;
+      const np = normPlate(d.plateNo);
+      if (np && activePlates.has(np)) return true;
+      return monthVouchersAll.some((v) => voucherMatchesPerson(v, d.nameEn, d.nameAr, d.iqamaNo));
+    });
+  }, [
+    drivers,
+    includeInactiveDrivers,
+    monthTripsAll,
+    eligibleDriverPenalties,
+    settledDriverPenaltiesMonth,
+    eligibleCarPenalties,
+    settledCarPenaltiesMonth,
+    monthFleetIssuesAll,
+    monthVouchersAll,
+  ]);
 
   const driverPlateMap = useMemo(() => {
     const map = new Map<string, Driver>();
@@ -199,15 +335,21 @@ export function SalaryClosingView() {
           ? [{ labelEn: 'Deductions & Advances', labelAr: 'الخصومات والسلف', amount: ded, tone: 'danger' }]
           : [{ labelEn: 'Deductions & Advances', labelAr: 'الخصومات والسلف', amount: 0 }];
 
+      const empVouchers = monthVouchersAll.filter((v) =>
+        voucherMatchesPerson(v, emp.nameEn, emp.nameAr, emp.iqamaNo)
+      );
+
       return {
         kind: 'employee',
         id: emp.id,
+        codeLabel: emp.serialNo ? `EMP-${String(emp.serialNo).padStart(3, '0')}` : undefined,
         nameEn: emp.nameEn,
         nameAr: emp.nameAr,
         roleEn: emp.designationEn,
         roleAr: emp.designationAr,
         iqamaNo: emp.iqamaNo,
         mobile: emp.mobile,
+        dateOfBirth: emp.dateOfBirth,
         branch: emp.branch,
         joiningDate: emp.joiningDate,
         earnings,
@@ -218,12 +360,18 @@ export function SalaryClosingView() {
         carryForward,
         driverPenalties: [],
         carPenalties: [],
+        settledDriverPenalties: [],
+        settledCarPenalties: [],
+        monthTrips: [],
+        monthVouchers: empVouchers,
+        monthFleetIssues: [],
         attendanceCounts: counts,
+        attendanceDays: rec,
         notes: emp.notes,
         sourceEmployee: emp,
       };
     });
-  }, [employees, monthAttendanceSheet]);
+  }, [employees, monthAttendanceSheet, monthVouchersAll]);
 
   const driverRows = useMemo<ClosingRow[]>(() => {
     // Group driver penalties by driverId
@@ -242,6 +390,40 @@ export function SalaryClosingView() {
       const arr = cpByDriver.get(matched.id) ?? [];
       arr.push(c);
       cpByDriver.set(matched.id, arr);
+    }
+
+    // Group settled/paid fines in monthKey for full-month transparency
+    const settledDpByDriver = new Map<string, DriverPenalty[]>();
+    for (const p of settledDriverPenaltiesMonth) {
+      const arr = settledDpByDriver.get(p.driverId) ?? [];
+      arr.push(p);
+      settledDpByDriver.set(p.driverId, arr);
+    }
+    const settledCpByDriver = new Map<string, CarPenalty[]>();
+    for (const c of settledCarPenaltiesMonth) {
+      const matched = driverPlateMap.get(normPlate(c.plateNo));
+      if (!matched) continue;
+      const arr = settledCpByDriver.get(matched.id) ?? [];
+      arr.push(c);
+      settledCpByDriver.set(matched.id, arr);
+    }
+
+    // Group trips in monthKey by driverId or normalized name
+    const tripsByDriver = new Map<string, Trip[]>();
+    for (const tr of monthTripsAll) {
+      const arr = tripsByDriver.get(tr.driverId) ?? [];
+      arr.push(tr);
+      tripsByDriver.set(tr.driverId, arr);
+    }
+
+    // Group fleet issues in monthKey by matched plateNo -> driverId
+    const issuesByDriver = new Map<string, FleetIssue[]>();
+    for (const fi of monthFleetIssuesAll) {
+      const matched = driverPlateMap.get(normPlate(fi.plateNo));
+      if (!matched) continue;
+      const arr = issuesByDriver.get(matched.id) ?? [];
+      arr.push(fi);
+      issuesByDriver.set(matched.id, arr);
     }
 
     return driversIncluded.map((d) => {
@@ -304,9 +486,20 @@ export function SalaryClosingView() {
         deductions.push({ labelEn: 'Deductions & Fines', labelAr: 'الخصومات والمخالفات', amount: 0 });
       }
 
+      const dTrips = (tripsByDriver.get(d.id) ?? []).slice().sort((a, b) =>
+        (a.departureDate || a.deliveryDate || '').localeCompare(b.departureDate || b.deliveryDate || '')
+      );
+      const dVouchers = monthVouchersAll.filter((v) =>
+        voucherMatchesPerson(v, d.nameEn, d.nameAr, d.iqamaNo)
+      );
+      const dIssues = issuesByDriver.get(d.id) ?? [];
+      const dSettledPen = settledDpByDriver.get(d.id) ?? [];
+      const dSettledCar = settledCpByDriver.get(d.id) ?? [];
+
       return {
         kind: 'driver',
         id: d.id,
+        codeLabel: d.driverNo ? `DRV-${d.driverNo}` : undefined,
         nameEn: d.nameEn,
         nameAr: d.nameAr,
         roleEn: d.carType ? `Driver — ${d.carType}` : 'Fleet Driver',
@@ -315,6 +508,7 @@ export function SalaryClosingView() {
         mobile: d.mobile,
         branch: d.branch,
         joiningDate: d.joiningDate,
+        leftDate: d.leftDate,
         plateNo: d.plateNo,
         plateAr: d.plateAr,
         statusLabel: d.status,
@@ -326,11 +520,26 @@ export function SalaryClosingView() {
         carryForward,
         driverPenalties: dPens,
         carPenalties: cFines,
+        settledDriverPenalties: dSettledPen,
+        settledCarPenalties: dSettledCar,
+        monthTrips: dTrips,
+        monthVouchers: dVouchers,
+        monthFleetIssues: dIssues,
         notes: d.notes,
         sourceDriver: d,
       };
     });
-  }, [driversIncluded, eligibleDriverPenalties, eligibleCarPenalties, driverPlateMap]);
+  }, [
+    driversIncluded,
+    eligibleDriverPenalties,
+    eligibleCarPenalties,
+    settledDriverPenaltiesMonth,
+    settledCarPenaltiesMonth,
+    monthTripsAll,
+    monthVouchersAll,
+    monthFleetIssuesAll,
+    driverPlateMap,
+  ]);
 
   const queryLower = search.trim().toLowerCase();
 
@@ -413,20 +622,34 @@ export function SalaryClosingView() {
         'Role / Vehicle',
         'Plate No',
         'Iqama No',
+        'Mobile',
         'Branch',
         'Status',
+        'Attendance (P/A/L/S/H/W)',
+        'Trips in Month',
+        'Vouchers Paid (SAR)',
+        'Fleet Issues in Month',
         'Gross Earnings (SAR)',
         'Advance & Manual Ded (SAR)',
         'Driver Penalties (SAR)',
         'Car Fines (SAR)',
+        'Settled Fines Info (SAR)',
         'Total Deductions (SAR)',
         'Net Payable (SAR)',
         'Carry Forward (SAR)',
+        'Notes',
       ],
       combined.map((r) => {
         const dpSum = r.driverPenalties.reduce((a, p) => a + p.amount, 0);
         const cpSum = r.carPenalties.reduce((a, c) => a + c.amount, 0);
+        const settledSum =
+          r.settledDriverPenalties.reduce((a, p) => a + p.amount, 0) +
+          r.settledCarPenalties.reduce((a, c) => a + c.amount, 0);
+        const voucherSum = r.monthVouchers.reduce((a, v) => a + v.amount, 0);
         const manualSum = Math.max(0, r.totalDeductions - dpSum - cpSum);
+        const attStr = r.attendanceCounts
+          ? `${r.attendanceCounts.P}/${r.attendanceCounts.A}/${r.attendanceCounts.L}/${r.attendanceCounts.S}/${r.attendanceCounts.H}/${r.attendanceCounts.W}`
+          : '';
         return [
           r.kind === 'employee' ? 'Employee' : 'Driver',
           r.nameEn,
@@ -434,15 +657,22 @@ export function SalaryClosingView() {
           r.roleEn,
           r.plateNo ?? '',
           r.iqamaNo ?? '',
+          r.mobile ?? '',
           r.branch,
           r.statusLabel ?? 'Active',
+          attStr,
+          String(r.monthTrips.length),
+          voucherSum.toFixed(2),
+          String(r.monthFleetIssues.length),
           r.gross.toFixed(2),
           manualSum.toFixed(2),
           dpSum.toFixed(2),
           cpSum.toFixed(2),
+          settledSum.toFixed(2),
           r.totalDeductions.toFixed(2),
           r.net.toFixed(2),
           r.carryForward.toFixed(2),
+          r.notes ?? '',
         ];
       })
     );
@@ -766,9 +996,23 @@ export function SalaryClosingView() {
                     <tr key={row.id} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-400">{idx + 1}</td>
                       <td className="py-2.5 px-4">
-                        <div className="font-medium text-slate-900">{isAr && row.nameAr ? row.nameAr : row.nameEn}</div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowFullMonthDetails(true);
+                            setSlipModal({ mode: 'single', rowKey: `employee:${row.id}` });
+                          }}
+                          className="text-left hover:underline font-medium text-slate-900 cursor-pointer"
+                        >
+                          {isAr && row.nameAr ? row.nameAr : row.nameEn}
+                        </button>
                         <div className="text-[11px] text-slate-500">
                           {isAr && row.roleAr ? row.roleAr : row.roleEn} · {trBranch(row.branch, isAr)}
+                          {row.monthVouchers.length > 0 && (
+                            <span className="mx-1.5 text-slate-600 font-mono">
+                              · {row.monthVouchers.length} {t('voucher(s)', 'سند')}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 whitespace-nowrap">
@@ -807,11 +1051,14 @@ export function SalaryClosingView() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setSlipModal({ mode: 'single', rowKey: `employee:${row.id}` })}
+                            onClick={() => {
+                              setShowFullMonthDetails(true);
+                              setSlipModal({ mode: 'single', rowKey: `employee:${row.id}` });
+                            }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
                           >
-                            <FileText className="w-3 h-3" />
-                            {t('Slip', 'كشف')}
+                            <Eye className="w-3 h-3" />
+                            {t('Details / Slip', 'التفاصيل / كشف')}
                           </button>
                         </div>
                       </td>
@@ -870,16 +1117,26 @@ export function SalaryClosingView() {
                     <tr key={row.id} className="hover:bg-slate-50/70">
                       <td className="py-2.5 px-4 font-mono text-xs text-slate-400">{idx + 1}</td>
                       <td className="py-2.5 px-4">
-                        <div className="font-medium text-slate-900">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowFullMonthDetails(true);
+                            setSlipModal({ mode: 'single', rowKey: `driver:${row.id}` });
+                          }}
+                          className="text-left hover:underline font-medium text-slate-900 cursor-pointer"
+                        >
                           {isAr && row.nameAr ? row.nameAr : row.nameEn}
                           {row.statusLabel && row.statusLabel !== 'Current' && (
                             <span className="mx-1.5 text-[10px] font-semibold text-red-700">
                               ({trDriverStatus(row.statusLabel as Driver['status'], isAr)})
                             </span>
                           )}
-                        </div>
+                        </button>
                         <div className="text-[11px] text-slate-500 font-mono">
                           {row.plateNo || t('No plate', 'بدون لوحة')} · {trBranch(row.branch, isAr)}
+                          {row.monthTrips.length > 0 && ` · ${row.monthTrips.length} ${t('trips', 'رحلات')}`}
+                          {row.monthVouchers.length > 0 && ` · ${row.monthVouchers.length} ${t('vch', 'سند')}`}
+                          {row.monthFleetIssues.length > 0 && ` · ${row.monthFleetIssues.length} ${t('issues', 'أعطال')}`}
                         </div>
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono text-xs tabular-nums">
@@ -922,11 +1179,14 @@ export function SalaryClosingView() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setSlipModal({ mode: 'single', rowKey: `driver:${row.id}` })}
+                            onClick={() => {
+                              setShowFullMonthDetails(true);
+                              setSlipModal({ mode: 'single', rowKey: `driver:${row.id}` });
+                            }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-md cursor-pointer whitespace-nowrap"
                           >
                             <FileText className="w-3 h-3" />
-                            {t('Slip', 'كشف')}
+                            {t('Details / Slip', 'التفاصيل / كشف')}
                           </button>
                         </div>
                       </td>
@@ -1119,11 +1379,20 @@ export function SalaryClosingView() {
             <div className="flex flex-wrap items-center justify-between gap-2 px-6 py-3 bg-slate-50 border-b border-slate-200 sticky top-0 z-10 no-print">
               <div className="text-xs font-semibold text-slate-700">
                 {t(
-                  `Salary Slips Ready: ${slipRows.length} page(s) — Period ${monthKey}`,
-                  `كشوف الرواتب الجاهزة: ${slipRows.length} صفحة — فترة ${monthKey}`
+                  `Monthly Reports / Slips: ${slipRows.length} page(s) — Period ${monthKey}`,
+                  `التقارير وكشوف الرواتب الشهرية: ${slipRows.length} صفحة — فترة ${monthKey}`
                 )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showFullMonthDetails}
+                    onChange={(e) => setShowFullMonthDetails(e.target.checked)}
+                    className="rounded border-slate-300 text-slate-900"
+                  />
+                  <span>{t('Include full month details', 'تضمين تفاصيل الشهر الكاملة')}</span>
+                </label>
                 <button
                   type="button"
                   onClick={openPrintPreview}
@@ -1166,15 +1435,17 @@ export function SalaryClosingView() {
                     </div>
 
                     {/* Person Info Block */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 bg-[#FAF8F4] border border-slate-200 rounded-lg p-4 text-xs">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#FAF8F4] border border-slate-200 rounded-lg p-4 text-xs">
                       <div>
                         <div className="text-slate-500">{row.kind === 'driver' ? 'Driver Name / السائق' : 'Employee Name / الموظف'}</div>
                         <div className="font-semibold text-slate-900 mt-0.5">{row.nameEn}</div>
                         {row.nameAr && <div className="font-arabic text-slate-600">{row.nameAr}</div>}
+                        {row.codeLabel && <div className="text-[10px] font-mono text-slate-500 mt-0.5">{row.codeLabel}</div>}
                       </div>
                       <div>
                         <div className="text-slate-500">{row.kind === 'driver' ? 'Vehicle / المركبة' : 'Designation / المسمى'}</div>
                         <div className="font-medium text-slate-900 mt-0.5">{row.roleEn}</div>
+                        {row.roleAr && <div className="font-arabic text-slate-500 text-[11px]">{row.roleAr}</div>}
                         {row.plateNo && (
                           <div className="font-mono text-slate-700 mt-0.5">
                             Plate: {row.plateNo}
@@ -1183,38 +1454,55 @@ export function SalaryClosingView() {
                         )}
                       </div>
                       <div>
-                        <div className="text-slate-500">Branch / الفرع</div>
+                        <div className="text-slate-500">Branch &amp; Status / الفرع</div>
                         <div className="font-medium text-slate-900 mt-0.5">{row.branch}</div>
-                        {row.statusLabel && (
-                          <div className="text-[11px] text-slate-600 mt-0.5">Status: {row.statusLabel}</div>
+                        <div className="text-[11px] text-slate-600 mt-0.5">{row.statusLabel || 'Active'}</div>
+                        {row.leftDate && (
+                          <div className="text-[10px] font-mono text-red-700 mt-0.5">
+                            Exit: {formatDateDisplay(row.leftDate)}
+                          </div>
                         )}
                       </div>
                       <div>
-                        <div className="text-slate-500">Iqama No / الإقامة</div>
+                        <div className="text-slate-500">Iqama &amp; Contact / الهوية</div>
                         <div className="font-mono font-medium text-slate-900 mt-0.5">{row.iqamaNo || '—'}</div>
-                      </div>
-                      <div>
-                        <div className="text-slate-500">Mobile / الجوال</div>
-                        <div className="font-mono text-slate-900 mt-0.5">{row.mobile || '—'}</div>
-                      </div>
-                      <div>
-                        <div className="text-slate-500">Joining Date / الالتحاق</div>
-                        <div className="font-mono text-slate-900 mt-0.5">
-                          {row.joiningDate ? formatDateDisplay(row.joiningDate) : '—'}
+                        <div className="font-mono text-slate-700 mt-0.5">{row.mobile || '—'}</div>
+                        <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                          Joined: {row.joiningDate ? formatDateDisplay(row.joiningDate) : '—'}
+                          {row.dateOfBirth ? ` · DOB: ${formatDateDisplay(row.dateOfBirth)}` : ''}
                         </div>
                       </div>
                     </div>
 
-                    {/* Attendance summary strip for employees */}
+                    {/* Attendance summary & day-by-day grid for employees */}
                     {row.kind === 'employee' && att && att.P + att.A + att.L + att.S + att.H + att.W > 0 && (
-                      <div className="flex flex-wrap items-center gap-4 px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-mono text-slate-700">
-                        <span className="font-sans font-semibold text-slate-600">Attendance ({monthKey}):</span>
-                        <span>Present (P): <strong className="text-emerald-700">{att.P}</strong></span>
-                        <span>Absent (A): <strong className={att.A > 0 ? 'text-red-700' : 'text-slate-900'}>{att.A}</strong></span>
-                        <span>Leave (L): <strong>{att.L}</strong></span>
-                        <span>Sick (S): <strong>{att.S}</strong></span>
-                        <span>Holiday (H): <strong>{att.H}</strong></span>
-                        <span>Weekend (W): <strong>{att.W}</strong></span>
+                      <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+                        <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-700">
+                          <span className="font-sans font-semibold text-slate-700">Attendance ({monthKey}):</span>
+                          <span>Present (P): <strong className="text-emerald-700">{att.P}</strong></span>
+                          <span>Absent (A): <strong className={att.A > 0 ? 'text-red-700' : 'text-slate-900'}>{att.A}</strong></span>
+                          <span>Leave (L): <strong>{att.L}</strong></span>
+                          <span>Sick (S): <strong>{att.S}</strong></span>
+                          <span>Holiday (H): <strong>{att.H}</strong></span>
+                          <span>Weekend (W): <strong>{att.W}</strong></span>
+                        </div>
+                        {showFullMonthDetails && row.attendanceDays && (
+                          <div className="grid grid-cols-[repeat(11,minmax(0,1fr))] sm:grid-cols-[repeat(16,minmax(0,1fr))] gap-1 pt-1">
+                            {Array.from({ length: daysInSelectedMonth }, (_, di) => {
+                              const day = String(di + 1);
+                              const code = (row.attendanceDays?.[day] ?? '') as AttendanceCode;
+                              return (
+                                <div
+                                  key={day}
+                                  className={`border rounded text-center py-0.5 leading-tight ${attendanceCellClass(code)}`}
+                                >
+                                  <div className="text-[8px] opacity-70">{day}</div>
+                                  <div className="text-[9px] font-mono font-semibold">{code || '·'}</div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1317,6 +1605,134 @@ export function SalaryClosingView() {
                         {formatSAR(row.net)} SAR
                       </div>
                     </div>
+
+                    {showFullMonthDetails && (
+                      <div className="space-y-3 text-[11px]">
+                        {/* Already settled/paid fines in selected month (transparency only, not double-deducted) */}
+                        {(row.settledDriverPenalties.length > 0 || row.settledCarPenalties.length > 0) && (
+                          <div className="border border-slate-200 rounded-lg overflow-hidden">
+                            <div className="bg-slate-100 px-3 py-1.5 font-semibold text-slate-700">
+                              Previously Settled / Paid Fines in {monthKey} /{' '}
+                              <span className="font-arabic">مخالفات مسددة مسبقاً هذا الشهر (للاطلاع فقط)</span>
+                            </div>
+                            <table className="w-full text-[10px] border-collapse">
+                              <tbody>
+                                {row.settledDriverPenalties.map((p) => (
+                                  <tr key={p.id} className="border-t border-slate-200">
+                                    <td className="py-1 px-3 font-mono text-slate-500">{formatDateDisplay(p.date)}</td>
+                                    <td className="py-1 px-3 text-slate-700">Driver Penalty: {p.penaltyType}</td>
+                                    <td className="py-1 px-3 text-slate-500">{p.remarks || '—'}</td>
+                                    <td className="py-1 px-3 text-slate-600">{p.status}</td>
+                                    <td className="py-1 px-3 text-right font-mono">{formatSAR(p.amount)} SAR</td>
+                                  </tr>
+                                ))}
+                                {row.settledCarPenalties.map((c) => (
+                                  <tr key={c.id} className="border-t border-slate-200">
+                                    <td className="py-1 px-3 font-mono text-slate-500">{formatDateDisplay(c.date || c.batchDate)}</td>
+                                    <td className="py-1 px-3 text-slate-700">Car Fine ({c.plateNo})</td>
+                                    <td className="py-1 px-3 text-slate-500">
+                                      {[c.violationNo ? `#${c.violationNo}` : '', c.city ?? ''].filter(Boolean).join(' · ') || '—'}
+                                    </td>
+                                    <td className="py-1 px-3 text-slate-600">{c.status}</td>
+                                    <td className="py-1 px-3 text-right font-mono">{formatSAR(c.amount)} SAR</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* Driver Trips in Month */}
+                        {row.kind === 'driver' && row.monthTrips.length > 0 && (
+                          <div className="border border-slate-200 rounded-lg overflow-hidden">
+                            <div className="bg-slate-100 px-3 py-1.5 font-semibold text-slate-700 flex items-center justify-between">
+                              <span>
+                                Trips in {monthKey} / <span className="font-arabic">رحلات الشهر</span>
+                              </span>
+                              <span className="font-mono text-slate-600">{row.monthTrips.length} trip(s)</span>
+                            </div>
+                            <table className="w-full text-[10px] border-collapse">
+                              <thead className="bg-slate-50 text-slate-500 border-t border-slate-200">
+                                <tr>
+                                  <th className="py-1 px-3 text-left">Trip #</th>
+                                  <th className="py-1 px-3 text-left">Date</th>
+                                  <th className="py-1 px-3 text-left">Route</th>
+                                  <th className="py-1 px-3 text-left">Cargo</th>
+                                  <th className="py-1 px-3 text-right">Status</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {row.monthTrips.map((tr) => (
+                                  <tr key={tr.id} className="border-t border-slate-200">
+                                    <td className="py-1 px-3 font-mono">{tr.tripNo || '—'}</td>
+                                    <td className="py-1 px-3 font-mono text-slate-600">
+                                      {formatDateDisplay(tr.departureDate || tr.deliveryDate)}
+                                    </td>
+                                    <td className="py-1 px-3">{tr.origin} → {tr.destination}</td>
+                                    <td className="py-1 px-3 text-slate-600">{tr.cargo || '—'}</td>
+                                    <td className="py-1 px-3 text-right">{tr.status}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* Driver Fleet Issues in Month */}
+                        {row.kind === 'driver' && row.monthFleetIssues.length > 0 && (
+                          <div className="border border-slate-200 rounded-lg overflow-hidden">
+                            <div className="bg-slate-100 px-3 py-1.5 font-semibold text-slate-700 flex items-center justify-between">
+                              <span>
+                                Fleet Issues ({row.plateNo}) in {monthKey} /{' '}
+                                <span className="font-arabic">أعطال المركبة</span>
+                              </span>
+                              <span className="font-mono text-slate-600">{row.monthFleetIssues.length} issue(s)</span>
+                            </div>
+                            <table className="w-full text-[10px] border-collapse">
+                              <tbody>
+                                {row.monthFleetIssues.map((fi) => (
+                                  <tr key={fi.id} className="border-t border-slate-200">
+                                    <td className="py-1 px-3 font-mono text-slate-500">{formatDateDisplay(fi.date)}</td>
+                                    <td className="py-1 px-3">{fi.company}</td>
+                                    <td className="py-1 px-3">{fi.issue}</td>
+                                    <td className="py-1 px-3 text-right font-mono">{formatSAR(fi.penaltyAmount)} SAR</td>
+                                    <td className="py-1 px-3 text-right">{fi.status}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {/* Cash / Vouchers Paid in Month (Both Employees & Drivers) */}
+                        {row.monthVouchers.length > 0 && (
+                          <div className="border border-slate-200 rounded-lg overflow-hidden">
+                            <div className="bg-slate-100 px-3 py-1.5 font-semibold text-slate-700 flex items-center justify-between">
+                              <span>
+                                Cash &amp; Vouchers Paid in {monthKey} /{' '}
+                                <span className="font-arabic">السندات والمدفوعات</span>
+                              </span>
+                              <span className="font-mono text-slate-800">
+                                Total: {formatSAR(row.monthVouchers.reduce((s, v) => s + v.amount, 0))} SAR
+                              </span>
+                            </div>
+                            <table className="w-full text-[10px] border-collapse">
+                              <tbody>
+                                {row.monthVouchers.map((v) => (
+                                  <tr key={v.id} className="border-t border-slate-200">
+                                    <td className="py-1 px-3 font-mono">{v.voucherNo}</td>
+                                    <td className="py-1 px-3 font-mono text-slate-500">{formatDateDisplay(v.date)}</td>
+                                    <td className="py-1 px-3">{v.descriptionEn}</td>
+                                    <td className="py-1 px-3 text-slate-500">{v.paymentMethod}</td>
+                                    <td className="py-1 px-3 text-right font-mono font-semibold">{formatSAR(v.amount)} SAR</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {row.notes && <div className="text-xs text-slate-500">Notes: {row.notes}</div>}
 
