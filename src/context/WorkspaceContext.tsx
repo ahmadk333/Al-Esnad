@@ -30,6 +30,7 @@ import { auth, authPersistenceReady, googleProvider, testConnection } from '../f
 import {
   carPenaltyPayload,
   customerCarPayload,
+  deleteEntitiesByIds,
   driverPayload,
   driverPenaltyPayload,
   employeePayload,
@@ -61,7 +62,7 @@ import type {
   Voucher,
 } from '../types/domain';
 import { DEFAULT_COMPANY_SETTINGS, isSafeLogoUrl } from '../utils/branding';
-import type { WorkspaceSnapshotData } from '../utils/excelImport';
+import type { RemovedIdsMap, WorkspaceSnapshotData } from '../utils/excelImport';
 
 const STORAGE_KEY = 'al-esnad-offline-v1';
 
@@ -206,7 +207,11 @@ interface WorkspaceContextValue {
 
   exportBackupJson: () => void;
   importBackupJson: (jsonText: string) => boolean;
-  applyBulkImport: (nextData: Partial<WorkspaceSnapshotData>, summary: string) => Promise<void>;
+  applyBulkImport: (
+    nextData: Partial<WorkspaceSnapshotData>,
+    summary: string,
+    removedIds?: RemovedIdsMap
+  ) => Promise<void>;
   markClosingDeductionsSettled: (driverPenaltyIds: string[], carPenaltyIds: string[]) => Promise<void>;
   deleteDataByFilter: (req: DataFilterRequest) => Promise<number>;
   resetToSeedDefaults: () => void;
@@ -1133,7 +1138,11 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const applyBulkImport = useCallback(
-    async (nextData: Partial<WorkspaceSnapshotData>, summary: string) => {
+    async (
+      nextData: Partial<WorkspaceSnapshotData>,
+      summary: string,
+      removedIds?: RemovedIdsMap
+    ) => {
       const mergedDrivers = nextData.drivers ?? drivers;
       const mergedTrips = nextData.trips ?? trips;
       const mergedEmployees = nextData.employees ?? employees;
@@ -1195,6 +1204,14 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             },
             (label) => setSyncMessage(`Syncing ${label}...`)
           );
+          if (removedIds) {
+            const subEntries = Object.entries(removedIds) as Array<[keyof WorkspaceSnapshotData, string[] | undefined]>;
+            for (const [sub, ids] of subEntries) {
+              if (ids && ids.length > 0) {
+                await deleteEntitiesByIds(wsId, sub, ids, (msg) => setSyncMessage(msg));
+              }
+            }
+          }
           setCloudSynced(true);
           showToast(`${summary} — saved offline & online.`);
         } catch (err) {

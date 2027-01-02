@@ -1,7 +1,9 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require('electron');
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const { execFile } = require('child_process');
 
 let autoUpdater = null;
 try {
@@ -42,6 +44,14 @@ const AUTH_POPUP_HOSTS = new Set([
   'apis.google.com',
 ]);
 
+const ALLOWED_UPDATE_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'codeload.github.com',
+]);
+
 let mainWindow = null;
 let localServer = null;
 let updaterReady = false;
@@ -53,6 +63,308 @@ let installAfterDownload = false;
 let lastUpdateCheckAt = 0;
 let restoredFromUpdate = false;
 let startupAuthConsumed = false;
+let activeDistDir = DIST_DIR;
+let activeLiveVersion = '';
+let pendingBundleUpdate = null; // { version, url, size }
+let downloadedBundleReady = false; // true after zip downloaded (before extract/apply)
+
+function compareSemver(a, b) {
+  const parse = (v) =>
+    String(v || '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
+function isValidSemver(v) {
+  return /^\d+\.\d+\.\d+/.test(String(v || '').trim().replace(/^v/i, ''));
+}
+
+function getLiveDistDir() {
+  return path.join(app.getPath('userData'), 'live-dist');
+}
+
+function getLiveDistMetaPath() {
+  return path.join(app.getPath('userData'), 'live-dist-meta.json');
+}
+
+function getLiveBundleZipPath() {
+  return path.join(app.getPath('userData'), 'app-bundle-update.zip');
+}
+
+function getLiveStagingDir() {
+  return path.join(app.getPath('userData'), 'live-dist-staging');
+}
+
+function getEffectiveVersion() {
+  return activeLiveVersion || app.getVersion();
+}
+
+function resolveInitialActiveDist() {
+  try {
+    const metaPath = getLiveDistMetaPath();
+    const liveDir = getLiveDistDir();
+    if (!fs.existsSync(metaPath) || !fs.existsSync(path.join(liveDir, 'index.html'))) {
+      activeDistDir = DIST_DIR;
+      activeLiveVersion = '';
+      return;
+    }
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    if (meta && isValidSemver(meta.version) && compareSemver(meta.version, app.getVersion()) > 0) {
+      activeDistDir = liveDir;
+      activeLiveVersion = String(meta.version).replace(/^v/i, '');
+      return;
+    }
+    // Base installer is newer or equal — serve built-in dist/
+    activeDistDir = DIST_DIR;
+    activeLiveVersion = '';
+  } catch {
+    activeDistDir = DIST_DIR;
+    activeLiveVersion = '';
+  }
+}
+
+function isAllowedUpdateUrl(urlString) {
+  try {
+    const parsed = new URL(urlString);
+    return parsed.protocol === 'https:' && ALLOWED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function httpsGetJson(urlString, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    if (!isAllowedUpdateUrl(urlString)) {
+      reject(new Error('Blocked unsafe update URL.'));
+      return;
+    }
+    const req = https.get(
+      urlString,
+      {
+        headers: {
+          'User-Agent': 'Al-Esnad-Desktop-Updater',
+          Accept: 'application/vnd.github+json',
+        },
+        timeout: 15000,
+      },
+      (res) => {
+        const code = res.statusCode || 0;
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error('Too many redirects while checking updates.'));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, urlString).toString();
+          resolve(httpsGetJson(nextUrl, redirectsLeft - 1));
+          return;
+        }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+          if (body.length > 2 * 1024 * 1024) {
+            req.destroy(new Error('Update response too large.'));
+          }
+        });
+        res.on('end', () => {
+          if (code < 200 || code >= 300) {
+            reject(new Error(`HTTP ${code} from update server.`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch {
+            reject(new Error('Invalid update metadata received.'));
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('Update check timed out (network).')));
+    req.on('error', reject);
+  });
+}
+
+function downloadFileWithProgress(urlString, destPath, expectedSize, onProgress, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    if (!isAllowedUpdateUrl(urlString)) {
+      reject(new Error('Blocked unsafe download URL.'));
+      return;
+    }
+    const req = https.get(
+      urlString,
+      {
+        headers: {
+          'User-Agent': 'Al-Esnad-Desktop-Updater',
+          Accept: 'application/octet-stream',
+        },
+        timeout: 60000,
+      },
+      (res) => {
+        const code = res.statusCode || 0;
+        if (code >= 300 && code < 400 && res.headers.location) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error('Too many redirects while downloading update.'));
+            return;
+          }
+          const nextUrl = new URL(res.headers.location, urlString).toString();
+          resolve(downloadFileWithProgress(nextUrl, destPath, expectedSize, onProgress, redirectsLeft - 1));
+          return;
+        }
+        if (code < 200 || code >= 300) {
+          res.resume();
+          reject(new Error(`HTTP ${code} while downloading update bundle.`));
+          return;
+        }
+        const total = Number(res.headers['content-length']) || Number(expectedSize) || 0;
+        let received = 0;
+        let lastPct = -1;
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const out = fs.createWriteStream(destPath);
+        res.on('data', (chunk) => {
+          received += chunk.length;
+          if (total > 0) {
+            const pct = Math.min(99, Math.round((received / total) * 100));
+            if (pct !== lastPct) {
+              lastPct = pct;
+              onProgress(pct);
+            }
+          }
+        });
+        res.pipe(out);
+        out.on('finish', () => {
+          out.close(() => {
+            onProgress(100);
+            resolve();
+          });
+        });
+        out.on('error', (err) => {
+          try {
+            fs.unlinkSync(destPath);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('Update download timed out (network).')));
+    req.on('error', reject);
+  });
+}
+
+function extractZipArchive(zipPath, destDir) {
+  return new Promise((resolve, reject) => {
+    fs.rmSync(destDir, { recursive: true, force: true });
+    fs.mkdirSync(destDir, { recursive: true });
+
+    if (process.platform === 'win32') {
+      execFile(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          'Expand-Archive -LiteralPath $env:ALESNAD_ZIP -DestinationPath $env:ALESNAD_DEST -Force',
+        ],
+        {
+          env: {
+            ...process.env,
+            ALESNAD_ZIP: zipPath,
+            ALESNAD_DEST: destDir,
+          },
+          timeout: 60000,
+          windowsHide: true,
+        },
+        (err) => {
+          if (err) reject(err);
+          else resolve();
+        }
+      );
+      return;
+    }
+
+    execFile('unzip', ['-o', '-q', zipPath, '-d', destDir], { timeout: 60000 }, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function applyLiveBundleFromZip(version) {
+  const zipPath = getLiveBundleZipPath();
+  const stagingDir = getLiveStagingDir();
+  const liveDir = getLiveDistDir();
+  const prevDir = path.join(app.getPath('userData'), 'live-dist-prev');
+
+  await extractZipArchive(zipPath, stagingDir);
+
+  let sourceRoot = stagingDir;
+  if (!fs.existsSync(path.join(sourceRoot, 'index.html'))) {
+    const nested = path.join(stagingDir, 'dist');
+    if (fs.existsSync(path.join(nested, 'index.html'))) {
+      sourceRoot = nested;
+    } else {
+      throw new Error('Downloaded update bundle is missing index.html.');
+    }
+  }
+
+  fs.rmSync(prevDir, { recursive: true, force: true });
+  if (fs.existsSync(liveDir)) {
+    fs.renameSync(liveDir, prevDir);
+  }
+  try {
+    fs.renameSync(sourceRoot, liveDir);
+  } catch (err) {
+    // Fallback copy if needed
+    fs.cpSync(sourceRoot, liveDir, { recursive: true });
+    if (err && fs.existsSync(path.join(liveDir, 'index.html'))) {
+      // ok
+    }
+  }
+  fs.rmSync(prevDir, { recursive: true, force: true });
+  fs.rmSync(stagingDir, { recursive: true, force: true });
+  try {
+    fs.unlinkSync(zipPath);
+  } catch {
+    // ignore
+  }
+
+  const cleanVer = String(version || '').replace(/^v/i, '');
+  fs.writeFileSync(
+    getLiveDistMetaPath(),
+    JSON.stringify({ version: cleanVer, updatedAt: new Date().toISOString() }, null, 2),
+    'utf8'
+  );
+
+  activeDistDir = liveDir;
+  activeLiveVersion = cleanVer;
+  pendingBundleUpdate = null;
+  downloadedBundleReady = false;
+  updateDownloadedReady = false;
+
+  sendUpdateStatus({ status: 'installing', version: cleanVer });
+  buildAppMenu();
+
+  // Reload directly INSIDE the exact same open window — never closes, stays signed in!
+  setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.reloadIgnoringCache();
+    }
+  }, 450);
+}
 
 function getUpdateFlagPath() {
   return path.join(app.getPath('userData'), 'updating-restart.flag');
@@ -115,7 +427,7 @@ function sendUpdateStatus(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('update-status', {
       ...payload,
-      currentVersion: app.getVersion(),
+      currentVersion: getEffectiveVersion(),
       manual: manualUpdateCheck,
     });
   }
@@ -219,15 +531,75 @@ function initAutoUpdater() {
 }
 
 async function triggerUpdateCheck(isManual) {
-  if (!isManual && (isCheckingUpdate || isDownloadingUpdate || updateDownloadedReady)) {
+  if (!isManual && (isCheckingUpdate || isDownloadingUpdate || updateDownloadedReady || downloadedBundleReady)) {
     return;
   }
   manualUpdateCheck = Boolean(isManual);
+
+  const cfg = readUpdateConfig();
+  if (!app.isPackaged && !cfg) {
+    if (isManual) {
+      sendUpdateStatus({ status: 'unconfigured' });
+    }
+    manualUpdateCheck = false;
+    return;
+  }
+
+  // Prefer live in-window bundle update (app-bundle.zip) from GitHub Releases so window NEVER closes!
+  if (cfg) {
+    try {
+      isCheckingUpdate = true;
+      if (isManual) {
+        sendUpdateStatus({ status: 'checking' });
+      }
+      const apiUrl = `https://api.github.com/repos/${encodeURIComponent(cfg.owner)}/${encodeURIComponent(cfg.repo)}/releases/latest`;
+      const release = await httpsGetJson(apiUrl);
+      isCheckingUpdate = false;
+      lastUpdateCheckAt = Date.now();
+
+      const tagName = release && release.tag_name ? String(release.tag_name) : '';
+      const latestVer = tagName.replace(/^v/i, '').trim();
+      const assets = release && Array.isArray(release.assets) ? release.assets : [];
+      const bundleAsset = assets.find((a) => a && a.name === 'app-bundle.zip' && typeof a.browser_download_url === 'string');
+
+      if (isValidSemver(latestVer) && compareSemver(latestVer, getEffectiveVersion()) <= 0) {
+        pendingBundleUpdate = null;
+        if (isManual) {
+          sendUpdateStatus({ status: 'not-available' });
+        }
+        manualUpdateCheck = false;
+        return;
+      }
+
+      if (isValidSemver(latestVer) && bundleAsset) {
+        pendingBundleUpdate = {
+          version: latestVer,
+          url: bundleAsset.browser_download_url,
+          size: Number(bundleAsset.size) || 0,
+        };
+        sendUpdateStatus({ status: 'available', version: latestVer });
+        manualUpdateCheck = false;
+        return;
+      }
+      // If release exists without app-bundle.zip (older release), fall through to electron-updater
+    } catch (err) {
+      isCheckingUpdate = false;
+      if (isManual) {
+        sendUpdateStatus({
+          status: 'error',
+          message: formatUpdaterError(err),
+        });
+      }
+      manualUpdateCheck = false;
+      return;
+    }
+  }
+
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     if (isManual) {
       sendUpdateStatus({
         status: 'error',
-        message: 'Auto-update only works with the installed Setup version, not the Portable EXE.',
+        message: 'This release does not include a live update bundle yet. Push a new update to GitHub to enable in-window updates.',
       });
     }
     manualUpdateCheck = false;
@@ -263,21 +635,57 @@ async function triggerUpdateCheck(isManual) {
   }
 }
 
+async function performBundleDownload(applyImmediately) {
+  if (!pendingBundleUpdate) return;
+  const target = pendingBundleUpdate;
+  isDownloadingUpdate = true;
+  sendUpdateStatus({ status: 'downloading', version: target.version, percent: 0 });
+  try {
+    await downloadFileWithProgress(
+      target.url,
+      getLiveBundleZipPath(),
+      target.size,
+      (percent) => {
+        sendUpdateStatus({ status: 'downloading', version: target.version, percent });
+      }
+    );
+    isDownloadingUpdate = false;
+    if (applyImmediately) {
+      await applyLiveBundleFromZip(target.version);
+    } else {
+      downloadedBundleReady = true;
+      sendUpdateStatus({ status: 'downloaded', version: target.version });
+    }
+  } catch (err) {
+    isDownloadingUpdate = false;
+    manualUpdateCheck = true;
+    sendUpdateStatus({
+      status: 'error',
+      message: formatUpdaterError(err),
+    });
+    manualUpdateCheck = false;
+  }
+}
+
 function registerUpdaterIpc() {
   ipcMain.handle('auth:should-restore-session', () => {
     if (startupAuthConsumed) {
-      // Keep session alive across in-app reloads (Ctrl+R) while the window stays open
+      // Keep session alive across in-app reloads (Ctrl+R or live update) while the window stays open
       return true;
     }
     startupAuthConsumed = true;
     return restoredFromUpdate;
   });
 
-  ipcMain.handle('updater:get-version', () => app.getVersion());
+  ipcMain.handle('updater:get-version', () => getEffectiveVersion());
   ipcMain.handle('updater:check', async () => {
     await triggerUpdateCheck(true);
   });
   ipcMain.handle('updater:download', async () => {
+    if (pendingBundleUpdate) {
+      await performBundleDownload(false);
+      return;
+    }
     if (!autoUpdater || !updaterReady) return;
     try {
       installAfterDownload = false;
@@ -294,6 +702,20 @@ function registerUpdaterIpc() {
     }
   });
   ipcMain.handle('updater:download-and-install', async () => {
+    if (pendingBundleUpdate) {
+      if (downloadedBundleReady) {
+        try {
+          await applyLiveBundleFromZip(pendingBundleUpdate.version);
+        } catch (err) {
+          manualUpdateCheck = true;
+          sendUpdateStatus({ status: 'error', message: formatUpdaterError(err) });
+          manualUpdateCheck = false;
+        }
+        return;
+      }
+      await performBundleDownload(true);
+      return;
+    }
     if (!autoUpdater || !updaterReady) return;
     if (updateDownloadedReady) {
       sendUpdateStatus({ status: 'installing' });
@@ -316,7 +738,17 @@ function registerUpdaterIpc() {
       manualUpdateCheck = false;
     }
   });
-  ipcMain.handle('updater:install', () => {
+  ipcMain.handle('updater:install', async () => {
+    if (pendingBundleUpdate && downloadedBundleReady) {
+      try {
+        await applyLiveBundleFromZip(pendingBundleUpdate.version);
+      } catch (err) {
+        manualUpdateCheck = true;
+        sendUpdateStatus({ status: 'error', message: formatUpdaterError(err) });
+        manualUpdateCheck = false;
+      }
+      return;
+    }
     if (!autoUpdater || !updaterReady) return;
     sendUpdateStatus({ status: 'installing' });
     setTimeout(() => performSilentInstallAndRestart(), 600);
@@ -367,9 +799,8 @@ function registerUpdaterIpc() {
 }
 
 function createStaticServer() {
-  const distRoot = path.resolve(DIST_DIR);
-
   const server = http.createServer((req, res) => {
+    const distRoot = path.resolve(activeDistDir);
     const reqUrl = (req.url || '/').split('?')[0].split('#')[0];
     let safeRelPath;
     try {
@@ -406,6 +837,10 @@ function createStaticServer() {
 
     const ext = path.extname(targetFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const headers = { 'Content-Type': contentType };
+    if (ext === '.html' || ext === '.json' || ext === '.webmanifest') {
+      headers['Cache-Control'] = 'no-store, must-revalidate';
+    }
 
     fs.readFile(targetFile, (err, content) => {
       if (err) {
@@ -413,7 +848,7 @@ function createStaticServer() {
         res.end('Internal Server Error');
         return;
       }
-      res.writeHead(200, { 'Content-Type': contentType });
+      res.writeHead(200, headers);
       res.end(content);
     });
   });
@@ -515,7 +950,7 @@ function buildAppMenu() {
         },
         { type: 'separator' },
         {
-          label: `Version ${app.getVersion()}`,
+          label: `Version ${getEffectiveVersion()}`,
           enabled: false,
         },
       ],
@@ -593,6 +1028,7 @@ app.setName(APP_TITLE);
 app.commandLine.appendSwitch('disable-gpu-rasterization');
 
 app.whenReady().then(async () => {
+  resolveInitialActiveDist();
   restoredFromUpdate = readAndClearUpdateFlag();
   registerUpdaterIpc();
   buildAppMenu();

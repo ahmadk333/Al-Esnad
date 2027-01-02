@@ -506,6 +506,30 @@ export async function removeEntity(workspaceId: string, sub: string, id: string)
   }
 }
 
+export async function deleteEntitiesByIds(
+  workspaceId: string,
+  sub: string,
+  ids: string[],
+  onProgress?: (label: string) => void
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+  const chunkSize = 200;
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    onProgress?.(`Removing extra ${sub} (${Math.min(i + chunkSize, uniqueIds.length)}/${uniqueIds.length})`);
+    const batch = writeBatch(db);
+    for (const id of chunk) {
+      batch.delete(doc(db, 'workspaces', workspaceId, sub, id));
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, wsPath(workspaceId, sub));
+    }
+  }
+}
+
 export async function upsertAttendanceSheet(
   workspaceId: string,
   ownerId: string,

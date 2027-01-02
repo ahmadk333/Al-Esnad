@@ -122,8 +122,8 @@ export function UpdateBell({ onOpenSettings }: UpdateBellProps) {
                     </div>
                     <div className="text-[11px] text-slate-500 mt-0.5">
                       {t(
-                        'Downloads and restarts silently in place — no reinstall needed and you stay signed in.',
-                        'يتم التنزيل وإعادة التشغيل بصمت وتطبيق التحديث مباشرة دون إعادة تثبيت ودون تسجيل خروج.'
+                        'Applies right inside this open window — no closing, no reinstall, and you stay signed in.',
+                        'يُطبّق مباشرة داخل نفس النافذة المفتوحة دون إغلاق أو إعادة تثبيت ودون تسجيل خروج.'
                       )}
                     </div>
                   </div>
@@ -167,7 +167,7 @@ export function UpdateBell({ onOpenSettings }: UpdateBellProps) {
             ) : payload?.status === 'installing' ? (
               <div className="flex items-center gap-2 font-semibold text-slate-900">
                 <Loader2 className="w-4 h-4 text-[#A17A28] animate-spin" />
-                {t('Applying update and restarting...', 'جارٍ تطبيق التحديث وإعادة التشغيل...')}
+                {t('Applying update inside this window...', 'جارٍ تطبيق التحديث داخل النافذة...')}
               </div>
             ) : payload?.status === 'downloaded' ? (
               <div className="space-y-2.5">

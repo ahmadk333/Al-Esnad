@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, FileSpreadsheet, Layers, Loader2, ShieldCheck, Upload } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FileSpreadsheet, Layers, Loader2, ShieldCheck, Upload } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { useWorkspace } from '../context/WorkspaceContext';
 import {
@@ -17,7 +17,7 @@ import { EXCEL_IMPORT_EVENT, type ExcelImportTarget } from '../utils/excelImport
 import { Modal } from './Modal';
 
 type ImportMode = 'auto' | 'single';
-type PreviewFilter = 'changes' | 'new' | 'update' | 'unchanged' | 'skip';
+type PreviewFilter = 'changes' | 'new' | 'update' | 'remove' | 'unchanged' | 'skip';
 
 const TARGET_OPTIONS: Array<{
   id: ExcelImportTarget;
@@ -118,8 +118,8 @@ export function ExcelImportModal() {
   const [sheetTargets, setSheetTargets] = useState<Record<string, ExcelImportTarget | 'ignore'>>({});
   const [sheetOverrides, setSheetOverrides] = useState<Record<string, SheetColumnOverride>>({});
   const [updateMode, setUpdateMode] = useState<ImportUpdateMode>('update-and-fill');
-  const [autoCreateMissingDrivers, setAutoCreateMissingDrivers] = useState(true);
-  const [allowMultiplePerPlate, setAllowMultiplePerPlate] = useState(true);
+  const [autoCreateMissingDrivers, setAutoCreateMissingDrivers] = useState(false);
+  const [allowMultiplePerPlate, setAllowMultiplePerPlate] = useState(false);
   const [showAllRows, setShowAllRows] = useState(false);
   const [attendanceMonth, setAttendanceMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [previewFilter, setPreviewFilter] = useState<PreviewFilter>('changes');
@@ -243,16 +243,33 @@ export function ExcelImportModal() {
     return Object.values(sheetTargets).includes('attendance');
   }, [mode, target, sheetTargets]);
 
+  const detectedSingleTarget = useMemo(() => {
+    if (!parsed || mode !== 'single' || !sheetName) return null;
+    return detectSheetTarget(parsed.workbook, sheetName);
+  }, [parsed, mode, sheetName]);
+
+  const singleSectionMismatch =
+    mode === 'single' &&
+    detectedSingleTarget !== null &&
+    detectedSingleTarget !== 'ignore' &&
+    detectedSingleTarget !== target
+      ? detectedSingleTarget
+      : null;
+
   const filteredRows: ImportPreviewRow[] = useMemo(() => {
     if (!activePlan) return [];
     if (previewFilter === 'changes') {
-      const changes = activePlan.rows.filter((r) => r.action === 'new' || r.action === 'update');
+      const changes = activePlan.rows.filter(
+        (r) => r.action === 'new' || r.action === 'update' || r.action === 'remove'
+      );
       return changes.length > 0 ? changes : activePlan.rows;
     }
     return activePlan.rows.filter((r) => r.action === previewFilter);
   }, [activePlan, previewFilter]);
 
-  const totalActionable = activePlan ? activePlan.counts.newCount + activePlan.counts.updateCount : 0;
+  const totalActionable = activePlan
+    ? activePlan.counts.newCount + activePlan.counts.updateCount + activePlan.counts.removeCount
+    : 0;
 
   const handleConfirm = async () => {
     if (!activePlan || totalActionable === 0) {
@@ -272,10 +289,14 @@ export function ExcelImportModal() {
           : isAr
             ? targetMeta.labelAr
             : targetMeta.labelEn;
+      const rmPartEn =
+        activePlan.counts.removeCount > 0 ? `, ${activePlan.counts.removeCount} removed` : '';
+      const rmPartAr =
+        activePlan.counts.removeCount > 0 ? `، ${activePlan.counts.removeCount} محذوف` : '';
       const summary = isAr
-        ? `${sectionLabel}: ${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث`
-        : `${sectionLabel}: ${activePlan.counts.newCount} added, ${activePlan.counts.updateCount} updated`;
-      await applyBulkImport(activePlan.nextData, summary);
+        ? `${sectionLabel}: ${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث${rmPartAr}`
+        : `${sectionLabel}: ${activePlan.counts.newCount} added, ${activePlan.counts.updateCount} updated${rmPartEn}`;
+      await applyBulkImport(activePlan.nextData, summary, activePlan.removedIds);
       setOpen(false);
     } finally {
       setBusy(false);
@@ -318,10 +339,17 @@ export function ExcelImportModal() {
             </button>
           </div>
 
-          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            {t('Existing data is never deleted', 'لا يتم حذف أي بيانات حالية')}
-          </span>
+          {updateMode === 'replace-exact' ? (
+            <span className="inline-flex items-center gap-1 text-[11px] text-rose-700 font-medium">
+              <AlertTriangle className="w-3.5 h-3.5" />
+              {t('Extra rows not in file will be removed', 'سيتم حذف الصفوف الزائدة غير الموجودة بالملف')}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              {t('Existing data is never deleted', 'لا يتم حذف أي بيانات حالية')}
+            </span>
+          )}
         </div>
 
         {/* Options Row */}
@@ -358,6 +386,12 @@ export function ExcelImportModal() {
                 {t(
                   'Add new + update changed & fill missing fields (Recommended)',
                   'إضافة الجديد + تحديث التغييرات وإكمال الحقول الناقصة (موصى به)'
+                )}
+              </option>
+              <option value="replace-exact">
+                {t(
+                  'Match file exactly (Add new + update + remove extra rows not in file)',
+                  'مطابقة الملف تماماً (إضافة + تحديث + حذف الصفوف الزائدة)'
                 )}
               </option>
               <option value="fill-missing">
@@ -438,6 +472,31 @@ export function ExcelImportModal() {
         {mode === 'single' && (
           <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
             {isAr ? targetMeta.hintAr : targetMeta.hintEn}
+          </div>
+        )}
+
+        {/* Mismatch warning in single mode */}
+        {singleSectionMismatch && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                {t(
+                  `This sheet looks like "${TARGET_MAP.get(singleSectionMismatch)?.labelEn ?? singleSectionMismatch}", not "${targetMeta.labelEn}".`,
+                  `هذه الورقة تبدو أنها "${TARGET_MAP.get(singleSectionMismatch)?.labelAr ?? singleSectionMismatch}" وليست "${targetMeta.labelAr}".`
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTarget(singleSectionMismatch)}
+              className="px-2.5 py-1 text-[11px] font-semibold bg-amber-600 hover:bg-amber-700 text-white rounded-md cursor-pointer"
+            >
+              {t(
+                `Switch to ${TARGET_MAP.get(singleSectionMismatch)?.labelEn ?? singleSectionMismatch}`,
+                `تحويل إلى ${TARGET_MAP.get(singleSectionMismatch)?.labelAr ?? singleSectionMismatch}`
+              )}
+            </button>
           </div>
         )}
 
@@ -534,6 +593,9 @@ export function ExcelImportModal() {
                         <div className="flex items-center gap-1.5 text-[11px] font-mono">
                           <span className="text-emerald-700">+{s.counts.newCount}</span>
                           <span className="text-amber-700">~{s.counts.updateCount}</span>
+                          {s.counts.removeCount > 0 && (
+                            <span className="text-rose-700 font-semibold">-{s.counts.removeCount}</span>
+                          )}
                           <span className="text-slate-400">={s.counts.unchangedCount}</span>
                           {s.counts.skipCount > 0 && <span className="text-rose-600">!{s.counts.skipCount}</span>}
                         </div>
@@ -711,6 +773,16 @@ export function ExcelImportModal() {
           </div>
         )}
 
+        {/* Footer stop notice */}
+        {mode === 'single' && singlePlan?.footerStoppedAtRow && (
+          <div className="px-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+            {t(
+              `Stopped at row ${singlePlan.footerStoppedAtRow} (TOTAL / notes footer) — summary and notes rows below it were excluded.`,
+              `تم التوقف عند الصف ${singlePlan.footerStoppedAtRow} (صف الإجمالي / الملاحظات) — تم استبعاد الإجمالي والملاحظات تلقائياً.`
+            )}
+          </div>
+        )}
+
         {/* Diff Summary & Preview */}
         {activePlan && (
           <div className="space-y-3">
@@ -721,6 +793,11 @@ export function ExcelImportModal() {
               <span className="px-2.5 py-1 rounded bg-amber-50 border border-amber-200 text-amber-800">
                 {t(`Updated: ${activePlan.counts.updateCount}`, `محدث: ${activePlan.counts.updateCount}`)}
               </span>
+              {activePlan.counts.removeCount > 0 && (
+                <span className="px-2.5 py-1 rounded bg-rose-50 border border-rose-300 text-rose-800 font-semibold">
+                  {t(`Remove: ${activePlan.counts.removeCount}`, `حذف: ${activePlan.counts.removeCount}`)}
+                </span>
+              )}
               <span className="px-2.5 py-1 rounded bg-slate-100 border border-slate-200 text-slate-600">
                 {t(`Up to date: ${activePlan.counts.unchangedCount}`, `محدّث مسبقاً: ${activePlan.counts.unchangedCount}`)}
               </span>
@@ -752,6 +829,15 @@ export function ExcelImportModal() {
                   { id: 'changes', labelEn: `Changes (${totalActionable})`, labelAr: `التغييرات (${totalActionable})` },
                   { id: 'new', labelEn: `New (${activePlan.counts.newCount})`, labelAr: `جديد (${activePlan.counts.newCount})` },
                   { id: 'update', labelEn: `Updated (${activePlan.counts.updateCount})`, labelAr: `محدث (${activePlan.counts.updateCount})` },
+                  ...(activePlan.counts.removeCount > 0
+                    ? [
+                        {
+                          id: 'remove' as const,
+                          labelEn: `Removed (${activePlan.counts.removeCount})`,
+                          labelAr: `محذوف (${activePlan.counts.removeCount})`,
+                        },
+                      ]
+                    : []),
                   {
                     id: 'unchanged',
                     labelEn: `Up to date (${activePlan.counts.unchangedCount})`,
@@ -791,7 +877,9 @@ export function ExcelImportModal() {
                     const secMeta = TARGET_MAP.get(row.target);
                     return (
                       <tr key={`${row.sheetName ?? ''}-${row.rowNum}-${idx}`}>
-                        <td className="py-1.5 px-3 font-mono text-slate-400">{row.rowNum}</td>
+                        <td className="py-1.5 px-3 font-mono text-slate-400">
+                          {row.rowNum > 0 ? row.rowNum : '—'}
+                        </td>
                         {mode === 'auto' && (
                           <td className="py-1.5 px-3 text-slate-600 whitespace-nowrap">
                             {secMeta ? (isAr ? secMeta.labelAr : secMeta.labelEn) : row.target}
@@ -804,6 +892,9 @@ export function ExcelImportModal() {
                           {row.action === 'update' && (
                             <span className="text-amber-700">{t('Update', 'تحديث')}</span>
                           )}
+                          {row.action === 'remove' && (
+                            <span className="text-rose-700 font-semibold">{t('Remove', 'حذف')}</span>
+                          )}
                           {row.action === 'unchanged' && (
                             <span className="text-slate-400">{t('Same', 'مطابق')}</span>
                           )}
@@ -815,6 +906,11 @@ export function ExcelImportModal() {
                         <td className="py-1.5 px-3 text-slate-600">
                           {row.action === 'skip' && row.reason ? (
                             <span className="text-rose-600">{row.reason}</span>
+                          ) : row.action === 'remove' && row.reason ? (
+                            <span className="text-rose-700">
+                              {row.summary ? `${row.summary} — ` : ''}
+                              {t('Not in file (will be removed)', 'غير موجود بالملف (سيُحذف)')}
+                            </span>
                           ) : (
                             row.summary
                           )}
@@ -883,10 +979,15 @@ export function ExcelImportModal() {
               <Upload className="w-3.5 h-3.5" />
             )}
             {activePlan && totalActionable > 0
-              ? t(
-                  `Sync & Save (${activePlan.counts.newCount} new, ${activePlan.counts.updateCount} updated)`,
-                  `مزامنة وحفظ (${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث)`
-                )
+              ? activePlan.counts.removeCount > 0
+                ? t(
+                    `Sync & Replace (${activePlan.counts.newCount} new, ${activePlan.counts.updateCount} updated, ${activePlan.counts.removeCount} removed)`,
+                    `مزامنة واستبدال (${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث، ${activePlan.counts.removeCount} محذوف)`
+                  )
+                : t(
+                    `Sync & Save (${activePlan.counts.newCount} new, ${activePlan.counts.updateCount} updated)`,
+                    `مزامنة وحفظ (${activePlan.counts.newCount} جديد، ${activePlan.counts.updateCount} محدث)`
+                  )
               : t('Sync & Save', 'مزامنة وحفظ')}
           </button>
         </div>

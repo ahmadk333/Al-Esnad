@@ -34,9 +34,9 @@ export interface WorkspaceSnapshotData {
   customerCars: CustomerCar[];
 }
 
-export type ImportUpdateMode = 'update-and-fill' | 'fill-missing' | 'new-only';
+export type ImportUpdateMode = 'update-and-fill' | 'fill-missing' | 'new-only' | 'replace-exact';
 
-export type PreviewAction = 'new' | 'update' | 'unchanged' | 'skip';
+export type PreviewAction = 'new' | 'update' | 'unchanged' | 'skip' | 'remove';
 
 export interface FieldChange {
   field: string;
@@ -61,6 +61,7 @@ export interface ImportCounts {
   updateCount: number;
   unchangedCount: number;
   skipCount: number;
+  removeCount: number;
 }
 
 export interface ParsedWorkbook {
@@ -68,16 +69,20 @@ export interface ParsedWorkbook {
   workbook: XLSX.WorkBook;
 }
 
+export type RemovedIdsMap = Partial<Record<keyof WorkspaceSnapshotData, string[]>>;
+
 export interface ImportPlan {
   target: ExcelImportTarget;
   rows: ImportPreviewRow[];
   counts: ImportCounts;
   nextData: Partial<WorkspaceSnapshotData>;
+  removedIds: RemovedIdsMap;
   headerRowNum: number;
   headers: string[];
   maxHeaderScan: number;
   autoCreatedDriversCount: number;
   dataRowsInFile: number;
+  footerStoppedAtRow?: number;
 }
 
 export interface SheetSyncResult {
@@ -89,6 +94,7 @@ export interface SheetSyncResult {
   headers: string[];
   maxHeaderScan: number;
   dataRowsInFile: number;
+  footerStoppedAtRow?: number;
 }
 
 export interface WorkbookSyncPlan {
@@ -96,6 +102,7 @@ export interface WorkbookSyncPlan {
   rows: ImportPreviewRow[];
   counts: ImportCounts;
   nextData: Partial<WorkspaceSnapshotData>;
+  removedIds: RemovedIdsMap;
   changedTargets: ExcelImportTarget[];
   autoCreatedDriversCount: number;
   dataRowsInFile: number;
@@ -156,10 +163,77 @@ export function normPlate(val: string | undefined): string {
 
 const SAUDI_PLATE_RE = /^(?:[a-z]{2,4}[\s\-–—_\/]*\d{1,4}|\d{1,4}[\s\-–—_\/]*[a-z]{2,4}|[\u0621-\u064A](?:[\s\-–—_]*[\u0621-\u064A]){1,3}[\s\-–—_\/]*\d{1,4}|\d{1,4}[\s\-–—_\/]*[\u0621-\u064A](?:[\s\-–—_]*[\u0621-\u064A]){1,3})$/i;
 
+const INVALID_PLATE_WORDS = new Set([
+  'car', 'cars', 'type', 'make', 'model', 'vehicle', 'truck', 'trailer', 'head', 'pickup', 'van', 'bus',
+  'plate', 'plateno', 'number', 'no', 'none', 'na', 'nil', 'pending', 'total', 'subtotal', 'grandtotal',
+  'summary', 'count', 'notes', 'note', 'source', 'status', 'delivered', 'present', 'presenthere',
+  'returned', 'returend', 'paid', 'unpaid', 'open', 'resolved', 'jeddah', 'riyadh', 'dammam', 'madina',
+  'رأس', 'راس', 'سيارة', 'سيارات', 'شاحنة', 'مقطورة', 'نوع', 'النوع', 'الاجمالي', 'الإجمالي', 'المجموع', 'ملاحظات',
+]);
+
 function isLikelyPlateValue(val: unknown): boolean {
   const s = normStr(val);
   if (!s || s.length < 4 || s.length > 18) return false;
   return SAUDI_PLATE_RE.test(s);
+}
+
+/**
+ * Rejects generic words ("Car", "Type", "Total", "Present Here", etc.) from ever being saved as a vehicle plate.
+ * Real vehicle plates / chassis numbers always contain at least one digit.
+ */
+function isRealPlateValue(val: unknown): boolean {
+  const s = normStr(val);
+  if (!s || s.length < 3 || s.length > 24) return false;
+  const compact = s.toLowerCase().replace(/[\s\-–—_\/\\.]+/g, '');
+  if (INVALID_PLATE_WORDS.has(compact) || INVALID_PLATE_WORDS.has(s.toLowerCase())) return false;
+  // Must contain at least one digit (e.g. "UER - 7042", "4324KXA", "أ ب ج 1234", or chassis)
+  if (!/\d/.test(s)) return false;
+  // Reject pure count labels like "33 cars"
+  if (/^\d+\s*(cars?|vehicles?|items?|rows?|سيارة|سيارات)$/i.test(s)) return false;
+  return true;
+}
+
+function isFooterTotalOrNotesRow(row: unknown[]): boolean {
+  const vals = row.map(normStr).filter(Boolean);
+  if (vals.length === 0) return false;
+  const hasPlate = vals.some((v) => isLikelyPlateValue(v));
+  const hasIqama = vals.some((v) => /^(?:1|2|05)\d{8,9}$/.test(v.replace(/\s+/g, '')));
+  if (hasPlate || hasIqama) return false;
+
+  const first = vals[0].toLowerCase();
+  const second = (vals[1] ?? '').toLowerCase();
+  const combinedFirst = `${first} ${second}`;
+
+  if (
+    first === 'total' ||
+    first === 'grand total' ||
+    first === 'sub total' ||
+    first === 'subtotal' ||
+    first.startsWith('total |') ||
+    first.startsWith('total:') ||
+    first.startsWith('total ') && first.includes('إجمال') ||
+    first === 'الإجمالي' ||
+    first === 'الاجمالي' ||
+    first === 'المجموع' ||
+    combinedFirst.includes('الإجمالي') && first.includes('total') ||
+    combinedFirst.includes('الاجمالي') && first.includes('total')
+  ) {
+    return true;
+  }
+
+  // Footnote block below table (e.g. "Notes: Source: your Customer_Cars file...")
+  if (
+    vals.length <= 2 &&
+    (first.startsWith('notes:') ||
+      first.startsWith('note:') ||
+      first.startsWith('source:') ||
+      first.startsWith('ملاحظة:') ||
+      first.startsWith('ملاحظات:'))
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 function isSummaryRow(data: Record<string, unknown>): boolean {
@@ -176,6 +250,7 @@ function isSummaryRow(data: Record<string, unknown>): boolean {
       v === 'grand total' ||
       v === 'sub total' ||
       v === 'subtotal' ||
+      v.startsWith('total |') ||
       v === 'total:' ||
       v === 'grand total:' ||
       v === 'count' ||
@@ -221,7 +296,15 @@ function parseDateIso(val: unknown): string {
     const [, y, m, d] = ymd;
     return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
   }
-  return s.slice(0, 24);
+  // Never store arbitrary text like "Present Here" or "Delivered" in a date field!
+  const jsDate = Date.parse(s);
+  if (!Number.isNaN(jsDate) && /\d{4}/.test(s) && /[a-zA-Z]/.test(s)) {
+    const d = new Date(jsDate);
+    if (d.getUTCFullYear() >= 1990 && d.getUTCFullYear() <= 2100) {
+      return d.toISOString().slice(0, 10);
+    }
+  }
+  return '';
 }
 
 interface RowLookup {
@@ -307,9 +390,9 @@ const PLATE_ALIASES = [
 ];
 
 const MAKE_ALIASES = [
-  'Make', 'Model', 'Car', 'Car Name', 'Car Make', 'Car Model', 'Brand',
-  'Vehicle', 'Vehicle Name', 'Make / Model', 'Make/Model', 'Model / Make',
-  'الشركة المصنعة', 'الماركة', 'اسم السيارة', 'السيارة', 'الموديل', 'النوع',
+  'Make', 'Model', 'Car Name', 'Car Make', 'Car Model', 'Brand',
+  'Vehicle Name', 'Make / Model', 'Make/Model', 'Model / Make',
+  'الشركة المصنعة', 'الماركة', 'اسم السيارة', 'الموديل',
 ];
 
 const DRIVER_NAME_ALIASES = [
@@ -390,11 +473,18 @@ function parseFleetIssueStatus(val: unknown): FleetIssueStatus | null {
   return null;
 }
 
-function parseCustomerCarStatus(val: unknown): CustomerCarStatus | null {
+function parseCustomerCarStatus(val: unknown): { status: CustomerCarStatus; isReturned: boolean } | null {
   const s = normStr(val).toLowerCase();
   if (!s) return null;
-  if (s.includes('deliver') || s.includes('تم التسليم') || s.includes('تسليم')) return 'Delivered';
-  if (s.includes('present') || s.includes('here') || s.includes('موجود')) return 'Present Here';
+  if (s.includes('return') || s.includes('returend') || s.includes('retrun') || s.includes('مرتجع')) {
+    return { status: 'Present Here', isReturned: true };
+  }
+  if (s.includes('deliver') || s.includes('تم التسليم') || s.includes('تسليم')) {
+    return { status: 'Delivered', isReturned: false };
+  }
+  if (s.includes('present') || s.includes('here') || s.includes('موجود')) {
+    return { status: 'Present Here', isReturned: false };
+  }
   return null;
 }
 
@@ -442,6 +532,7 @@ interface ExtractedSheetTable {
   headerRowNum: number;
   maxHeaderScan: number;
   rows: Array<{ rowNum: number; data: Record<string, unknown> }>;
+  footerStoppedAtRow?: number;
 }
 
 function headerCellMatchesKnown(cellText: string): boolean {
@@ -596,11 +687,18 @@ function extractSheetTable(
   const displayHeaders = headers.filter((h) => !h.startsWith('__col_'));
 
   const rows: Array<{ rowNum: number; data: Record<string, unknown> }> = [];
+  let footerStoppedAtRow: number | undefined;
   for (let r = dataStartIdx; r < matrix.length; r++) {
     const arr = matrix[r];
     if (!Array.isArray(arr)) continue;
     const hasAnyValue = arr.some((c) => !isEmptyCell(c));
     if (!hasAnyValue) continue;
+    // Once real data rows have been read, STOP at the TOTAL / الإجمالي row or footnote Notes/Source block
+    // so summary tables, legends, and notes below the table never become fake entries!
+    if (rows.length >= 1 && isFooterTotalOrNotesRow(arr)) {
+      footerStoppedAtRow = r + 1;
+      break;
+    }
     const obj: Record<string, unknown> = {};
     for (let c = 0; c < headers.length; c++) {
       obj[headers[c]] = arr[c] ?? '';
@@ -614,6 +712,7 @@ function extractSheetTable(
     headerRowNum: bestHeaderIdx + 1,
     maxHeaderScan,
     rows,
+    footerStoppedAtRow,
   };
 }
 
@@ -622,21 +721,31 @@ function extractSheetTable(
  * when header matching fails (e.g., unusual or blank header label).
  */
 function guessPlateColumn(headers: string[], rows: Array<{ rowNum: number; data: Record<string, unknown> }>): string | undefined {
-  const sample = rows.slice(0, 25);
+  const sample = rows.slice(0, 60);
   if (!sample.length) return undefined;
   let bestCol: string | undefined;
   let bestHits = 0;
   for (const h of headers) {
-    let hits = 0;
-    for (const r of sample) {
-      if (isLikelyPlateValue(r.data[h])) hits += 1;
+    const hn = normKey(h);
+    if (hn && (hn.includes('date') || hn.includes('amount') || hn.includes('salary') || hn.includes('status') || hn.includes('note') || hn.includes('تاريخ') || hn.includes('مبلغ') || hn.includes('راتب') || hn.includes('حالة'))) {
+      continue;
     }
-    if (hits > bestHits) {
+    let hits = 0;
+    let nonEmpty = 0;
+    for (const r of sample) {
+      const val = r.data[h];
+      if (isEmptyCell(val)) continue;
+      nonEmpty += 1;
+      if (isLikelyPlateValue(val)) hits += 1;
+    }
+    if (nonEmpty === 0) continue;
+    const ratio = hits / nonEmpty;
+    if (hits >= Math.min(2, nonEmpty) && ratio >= 0.35 && hits > bestHits) {
       bestHits = hits;
       bestCol = h;
     }
   }
-  return bestHits >= Math.max(2, Math.floor(sample.length * 0.4)) ? bestCol : undefined;
+  return bestCol;
 }
 
 /**
@@ -670,17 +779,25 @@ export function detectSheetTarget(workbook: XLSX.WorkBook, sheetName: string): E
   }
   if (sn.includes('driver') || sn.includes('fleet') || sn.includes('سائق') || sn.includes('أسطول')) return 'drivers';
 
-  // Fallback: column header scoring
+  // Fallback: column header scoring (check Violations/Fines BEFORE Customer Cars so fines NEVER pollute Customer Cars!)
+  const hasAmount = hasAny(['Amount', 'Fine', 'Penalty Amount', 'المبلغ', 'الغرامة']);
+  const hasFineHints = hasAny(['Violation No', 'Batch Date', 'Mark', 'City', 'Time', 'رقم المخالفة', 'تاريخ الكشف', 'المدينة', 'الوقت', 'العلامة']);
   if (hasAny(['Voucher No', 'Paid To', 'Beneficiary', 'Payment Method', 'رقم السند', 'المستفيد'])) return 'vouchers';
-  if (hasAny(['Violation No', 'Batch Date', 'رقم المخالفة', 'تاريخ الكشف'])) return 'car-penalties';
+  if (hasAny(['Violation No', 'Batch Date', 'رقم المخالفة', 'تاريخ الكشف']) || (hasAmount && hasFineHints)) return 'car-penalties';
   if (hasAny(['Penalty Type', 'نوع المخالفة'])) return 'driver-penalties';
   if (hasAny(['Basic Salary', 'Allowances', 'Deductions', 'Designation', 'الراتب الأساسي', 'المسمى الوظيفي'])) return 'employees';
   if (hasAny(['Trip No', 'Departure Date', 'Delivery Date', 'Cargo', 'رقم الرحلة', 'تاريخ المغادرة'])) return 'trips';
   if (hasAny(['Issue', 'Problem', 'Penalty Amount', 'العطل', 'المشكلة'])) return 'fleet-issues';
-  if (hasAny([...MAKE_ALIASES, 'Date Received', 'Date Delivered', 'List Date', 'تاريخ الاستلام', 'تاريخ التسليم'])) return 'customer-cars';
+  if (!hasAmount && hasAny([...MAKE_ALIASES, 'Date Received', 'Date Delivered', 'List Date', 'تاريخ الاستلام', 'تاريخ التسليم', 'Destination', 'الوجهة'])) {
+    return 'customer-cars';
+  }
   if (hasAny([...DRIVER_NAME_ALIASES, ...PLATE_ALIASES, 'Iqama No', 'رقم الإقامة'])) return 'drivers';
 
   return 'ignore';
+}
+
+function emptyCounts(): ImportCounts {
+  return { newCount: 0, updateCount: 0, unchangedCount: 0, skipCount: 0, removeCount: 0 };
 }
 
 /**
@@ -691,10 +808,6 @@ export function findBestSheetForTarget(workbook: XLSX.WorkBook, target: ExcelImp
     if (detectSheetTarget(workbook, name) === target) return name;
   }
   return workbook.SheetNames[0] ?? '';
-}
-
-function emptyCounts(): ImportCounts {
-  return { newCount: 0, updateCount: 0, unchangedCount: 0, skipCount: 0 };
 }
 
 function isEmptyFieldValue(val: unknown): boolean {
@@ -815,11 +928,13 @@ function processSheetIntoState(
 ): {
   rows: ImportPreviewRow[];
   counts: ImportCounts;
+  removedIds: string[];
   headerRowNum: number;
   headers: string[];
   maxHeaderScan: number;
   autoCreatedDriversCount: number;
   dataRowsInFile: number;
+  footerStoppedAtRow?: number;
 } {
   const override = options.sheetOverrides?.[sheetName];
   const {
@@ -828,20 +943,53 @@ function processSheetIntoState(
     displayHeaders,
     headerRowNum,
     maxHeaderScan,
+    footerStoppedAtRow,
   } = extractSheetTable(workbook, sheetName, override?.headerRow);
   const autoPlateCol = override?.plateColumn || guessPlateColumn(headers, tableRows);
   const rows: ImportPreviewRow[] = [];
   const counts = emptyCounts();
+  const removedIds: string[] = [];
+  const matchedIds = new Set<string>();
   const mode = options.updateMode;
-  const autoCreateDrivers = options.autoCreateMissingDrivers !== false;
-  const allowMultiPlate = options.allowMultiplePerPlate !== false;
+  const canOverwrite = mode === 'update-and-fill' || mode === 'replace-exact';
+  const autoCreateDrivers = options.autoCreateMissingDrivers === true;
+  const allowMultiPlate = options.allowMultiplePerPlate === true;
   let autoCreatedDriversCount = 0;
 
   const track = (action: PreviewAction) => {
     if (action === 'new') counts.newCount += 1;
     else if (action === 'update') counts.updateCount += 1;
     else if (action === 'unchanged') counts.unchangedCount += 1;
+    else if (action === 'remove') counts.removeCount += 1;
     else counts.skipCount += 1;
+  };
+
+  const applyExactReplace = <T extends { id: string }>(
+    list: T[],
+    getLabel: (item: T) => string,
+    getSummary: (item: T) => string
+  ): T[] => {
+    const matchedTotal = counts.newCount + counts.updateCount + counts.unchangedCount;
+    if (mode !== 'replace-exact' || matchedTotal === 0) return list;
+    const kept: T[] = [];
+    for (const item of list) {
+      if (matchedIds.has(item.id)) {
+        kept.push(item);
+      } else {
+        removedIds.push(item.id);
+        track('remove');
+        rows.push({
+          rowNum: 0,
+          sheetName,
+          target,
+          action: 'remove',
+          label: getLabel(item) || item.id,
+          summary: getSummary(item),
+          reason: 'Not in uploaded file (will be removed)',
+        });
+      }
+    }
+    return kept;
   };
 
   const skipSummaryRow = (rowNum: number, data: Record<string, unknown>) => {
@@ -944,7 +1092,7 @@ function processSheetIntoState(
           joiningDate: mergeFieldStr(existing, 'joiningDate', joiningDateIn, 'Joined', mode, changes),
           leftDate: mergeFieldStr(existing, 'leftDate', leftDateIn, 'Exit Date', mode, changes),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+            statusParsed && statusParsed !== existing.status && canOverwrite
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
           basicSalary: mergeFieldNum(existing, 'basicSalary', basicIn, 'Basic Salary', mode, changes, true),
@@ -954,6 +1102,7 @@ function processSheetIntoState(
           deductions: mergeFieldNum(existing, 'deductions', deductIn, 'Deductions', mode, changes, false),
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
         };
+        matchedIds.add(existing.id);
 
         if (changes.length > 0) {
           list[matchIdx] = updated;
@@ -1003,6 +1152,7 @@ function processSheetIntoState(
           notes: notesIn,
         };
         list.push(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1015,7 +1165,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.drivers = list;
+    working.drivers = applyExactReplace(
+      list,
+      (d) => d.nameEn || d.nameAr || d.plateNo || '—',
+      (d) => `${d.status} · ${d.plateNo || '—'}${d.iqamaNo ? ` · ${d.iqamaNo}` : ''}`
+    );
   } else if (target === 'employees') {
     const list = [...working.employees];
     for (const { rowNum, data } of tableRows) {
@@ -1071,6 +1225,7 @@ function processSheetIntoState(
           deductions: mergeFieldNum(existing, 'deductions', deductIn, 'Deductions', mode, changes, false),
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1117,6 +1272,7 @@ function processSheetIntoState(
         };
         const net = Math.max(0, created.basicSalary + created.allowances - created.deductions);
         list.push(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1129,7 +1285,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.employees = list;
+    working.employees = applyExactReplace(
+      list,
+      (e) => e.nameEn || e.nameAr || '—',
+      (e) => `${e.designationEn} · ${e.branch}`
+    );
   } else if (target === 'attendance') {
     const monthKey = options.attendanceMonthKey || new Date().toISOString().slice(0, 7);
     const list = working.attendance.map((s) => ({ ...s, records: { ...s.records } }));
@@ -1264,11 +1424,12 @@ function processSheetIntoState(
           destination: mergeFieldStr(existing, 'destination', destination, 'To', mode, changes),
           cargo: mergeFieldStr(existing, 'cargo', cargoIn, 'Cargo', mode, changes),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+            statusParsed && statusParsed !== existing.status && canOverwrite
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1322,6 +1483,7 @@ function processSheetIntoState(
           notes: notesIn,
         };
         list.unshift(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1334,7 +1496,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.trips = list;
+    working.trips = applyExactReplace(
+      list,
+      (t) => `${t.tripNo} · ${t.driverName}`,
+      (t) => `${t.origin} → ${t.destination} · ${t.departureDate || '—'}`
+    );
   } else if (target === 'vouchers') {
     const list = [...working.vouchers];
     for (const { rowNum, data } of tableRows) {
@@ -1392,17 +1558,18 @@ function processSheetIntoState(
           descriptionAr: mergeFieldStr(existing, 'descriptionAr', descArIn, 'Description Ar', mode, changes),
           invoiceNo: mergeFieldStr(existing, 'invoiceNo', invoiceNoIn, 'Invoice No', mode, changes),
           paymentMethod:
-            methodParsed && methodParsed !== existing.paymentMethod && mode === 'update-and-fill'
+            methodParsed && methodParsed !== existing.paymentMethod && canOverwrite
               ? (changes.push({ field: 'Method', from: existing.paymentMethod, to: methodParsed }), methodParsed)
               : existing.paymentMethod,
           amount: mergeFieldNum(existing, 'amount', amountIn, 'Amount', mode, changes, true),
           preparedBy: mergeFieldStr(existing, 'preparedBy', preparedByIn, 'Prepared By', mode, changes),
           source:
-            sourceParsed && sourceParsed !== existing.source && mode === 'update-and-fill'
+            sourceParsed && sourceParsed !== existing.source && canOverwrite
               ? (changes.push({ field: 'Source', from: existing.source, to: sourceParsed }), sourceParsed)
               : existing.source,
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1447,6 +1614,7 @@ function processSheetIntoState(
           notes: notesIn,
         };
         list.unshift(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1459,7 +1627,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.vouchers = list;
+    working.vouchers = applyExactReplace(
+      list,
+      (v) => v.voucherNo || v.paidToEn || '—',
+      (v) => `${v.paidToEn} · ${v.amount} SAR · ${v.date}`
+    );
   } else if (target === 'driver-penalties') {
     const list = [...working.driverPenalties];
     for (const { rowNum, data } of tableRows) {
@@ -1525,10 +1697,11 @@ function processSheetIntoState(
           time: mergeFieldStr(existing, 'time', timeIn, 'Time', mode, changes),
           remarks: mergeFieldStr(existing, 'remarks', remarksIn, 'Remarks', mode, changes),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+            statusParsed && statusParsed !== existing.status && canOverwrite
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1567,6 +1740,7 @@ function processSheetIntoState(
           status: statusParsed ?? 'Outstanding',
         };
         list.unshift(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1579,7 +1753,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.driverPenalties = list;
+    working.driverPenalties = applyExactReplace(
+      list,
+      (p) => p.driverName || '—',
+      (p) => `${p.penaltyType} · ${p.amount} SAR · ${p.date}`
+    );
   } else if (target === 'car-penalties') {
     const list = [...working.carPenalties];
     for (const { rowNum, data } of tableRows) {
@@ -1592,7 +1770,7 @@ function processSheetIntoState(
         pickStr(m, PLATE_ALIASES, override?.plateColumn) || (autoPlateCol ? normStr(data[autoPlateCol]) : '');
       const violationNo = pickStr(m, ['Violation No', 'Violation #', 'Ticket No', 'رقم المخالفة']);
       const amountIn = pickNum(m, ['Amount', 'Fine', 'المبلغ', 'الغرامة']);
-      const plateNo = plateNoRaw || (violationNo ? `PENDING-${violationNo}` : '');
+      const plateNo = isRealPlateValue(plateNoRaw) ? plateNoRaw : '';
       if (!plateNo || amountIn === null || amountIn <= 0) {
         track('skip');
         rows.push({
@@ -1602,7 +1780,7 @@ function processSheetIntoState(
           action: 'skip',
           label: plateNoRaw || violationNo || '—',
           summary: amountIn !== null ? `${amountIn} SAR` : '',
-          reason: !plateNo ? 'Missing plate & violation no' : 'Missing or zero amount',
+          reason: !plateNo ? 'Missing or invalid plate number' : 'Missing or zero amount',
         });
         continue;
       }
@@ -1640,10 +1818,11 @@ function processSheetIntoState(
           violationNo: mergeFieldStr(existing, 'violationNo', violationNo, 'Violation No', mode, changes),
           remarks: mergeFieldStr(existing, 'remarks', remarksIn, 'Remarks', mode, changes),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+            statusParsed && statusParsed !== existing.status && canOverwrite
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1685,6 +1864,7 @@ function processSheetIntoState(
           status: statusParsed ?? 'Unpaid',
         };
         list.unshift(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1697,7 +1877,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.carPenalties = list;
+    working.carPenalties = applyExactReplace(
+      list,
+      (c) => c.plateNo || '—',
+      (c) => `${c.amount} SAR · ${c.date || c.batchDate || '—'}`
+    );
   } else if (target === 'fleet-issues') {
     const list = [...working.fleetIssues];
     for (const { rowNum, data } of tableRows) {
@@ -1745,10 +1929,11 @@ function processSheetIntoState(
           carType: mergeFieldStr(existing, 'carType', carTypeIn, 'Car Type', mode, changes),
           penaltyAmount: mergeFieldNum(existing, 'penaltyAmount', penaltyIn, 'Penalty', mode, changes, false),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
+            statusParsed && statusParsed !== existing.status && canOverwrite
               ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
               : existing.status,
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1786,6 +1971,7 @@ function processSheetIntoState(
           status: statusParsed ?? 'Open',
         };
         list.unshift(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1798,7 +1984,11 @@ function processSheetIntoState(
         });
       }
     }
-    working.fleetIssues = list;
+    working.fleetIssues = applyExactReplace(
+      list,
+      (f) => f.plateNo || '—',
+      (f) => `${f.issue} · ${f.date}`
+    );
   } else if (target === 'customer-cars') {
     const list = [...working.customerCars];
     for (const { rowNum, data } of tableRows) {
@@ -1810,32 +2000,41 @@ function processSheetIntoState(
       const plateNoRaw =
         pickStr(m, PLATE_ALIASES, override?.plateColumn) ||
         (autoPlateCol ? normStr(data[autoPlateCol]) : '');
-      const makeIn = pickStr(m, MAKE_ALIASES);
+      const rawMakeIn = pickStr(m, MAKE_ALIASES);
+      const isGenericMake = /^(car|cars|vehicle|vehicles|سيارة|سيارات)$/i.test(rawMakeIn);
+      const makeIn = isGenericMake ? '' : rawMakeIn;
       const listDateIn = pickDate(m, ['List Date', 'Date', 'تاريخ القائمة', 'التاريخ']);
       const vehicleTypeIn = pickStr(m, ['Vehicle Type', 'Type', 'نوع المركبة']);
       const originIn = pickStr(m, ['Origin', 'From', 'من']);
       const destIn = pickStr(m, ['Destination', 'To', 'إلى', 'الى']);
       const receivedIn = pickDate(m, ['Date Received', 'Received', 'تاريخ الاستلام']);
       const deliveredIn = pickDate(m, ['Date Delivered', 'Delivered', 'تاريخ التسليم']);
-      const notesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
+      const rawNotesIn = pickStr(m, ['Notes', 'Remarks', 'ملاحظات']);
       const statusParsed = parseCustomerCarStatus(pickRaw(m, ['Status', 'الحالة']).value);
+      const incomingStatus = statusParsed?.status ?? null;
+      const notesIn =
+        statusParsed?.isReturned && !rawNotesIn.toLowerCase().includes('return') && !rawNotesIn.includes('مرتجع')
+          ? rawNotesIn
+            ? `${rawNotesIn} · Returned`
+            : 'Returned'
+          : rawNotesIn;
 
-      const hasAnyVehicleDetail = Boolean(makeIn || vehicleTypeIn || originIn || destIn || receivedIn || deliveredIn);
-      if (!plateNoRaw && !hasAnyVehicleDetail) {
+      if (!isRealPlateValue(plateNoRaw)) {
         track('skip');
         rows.push({
           rowNum,
           sheetName,
           target,
           action: 'skip',
-          label: '—',
+          label: plateNoRaw || makeIn || '—',
           summary: '',
-          reason: 'Missing plate number & vehicle details',
+          reason: plateNoRaw
+            ? `Not a real vehicle plate ("${plateNoRaw}")`
+            : 'Missing real plate number',
         });
         continue;
       }
-      const isPendingPlate = !plateNoRaw;
-      const plateNo = plateNoRaw || `PENDING-${rowNum}`;
+      const plateNo = plateNoRaw;
 
       const matchIdx = list.findIndex((c) => {
         if (normPlate(c.plateNo) !== normPlate(plateNo)) return false;
@@ -1852,6 +2051,7 @@ function processSheetIntoState(
         const changes: FieldChange[] = [];
         const updated: CustomerCar = {
           ...existing,
+          plateNo: mergeFieldStr(existing, 'plateNo', plateNo, 'Plate', mode, changes),
           listDate: mergeFieldStr(existing, 'listDate', listDateIn, 'List Date', mode, changes),
           vehicleType: mergeFieldStr(existing, 'vehicleType', vehicleTypeIn, 'Type', mode, changes),
           make: mergeFieldStr(existing, 'make', makeIn, 'Make', mode, changes),
@@ -1861,10 +2061,11 @@ function processSheetIntoState(
           dateDelivered: mergeFieldStr(existing, 'dateDelivered', deliveredIn, 'Delivered', mode, changes),
           notes: mergeFieldStr(existing, 'notes', notesIn, 'Notes', mode, changes),
           status:
-            statusParsed && statusParsed !== existing.status && mode === 'update-and-fill'
-              ? (changes.push({ field: 'Status', from: existing.status, to: statusParsed }), statusParsed)
+            incomingStatus && incomingStatus !== existing.status && canOverwrite
+              ? (changes.push({ field: 'Status', from: existing.status, to: incomingStatus }), incomingStatus)
               : existing.status,
         };
+        matchedIds.add(existing.id);
         if (changes.length > 0) {
           list[matchIdx] = updated;
           track('update');
@@ -1896,16 +2097,17 @@ function processSheetIntoState(
           serialNo: list.length + 1,
           listDate: listDateIn || new Date().toISOString().slice(0, 10),
           vehicleType: vehicleTypeIn,
-          make: makeIn || 'Car',
+          make: makeIn || rawMakeIn || vehicleTypeIn || 'Vehicle',
           plateNo,
           origin: originIn,
           destination: destIn,
-          status: statusParsed ?? 'Present Here',
+          status: incomingStatus ?? 'Present Here',
           dateReceived: receivedIn,
           dateDelivered: deliveredIn,
           notes: notesIn,
         };
         list.push(created);
+        matchedIds.add(created.id);
         track('new');
         rows.push({
           rowNum,
@@ -1913,22 +2115,28 @@ function processSheetIntoState(
           target,
           action: 'new',
           label: created.plateNo,
-          summary: `${created.make} · ${created.status}${isPendingPlate ? ' (No plate in file — marked PENDING)' : ''}`,
+          summary: `${created.make} · ${statusParsed?.isReturned ? 'Returned (Present Here)' : created.status}${created.destination ? ` · ${created.destination}` : ''}`,
           record: created,
         });
       }
     }
-    working.customerCars = list;
+    working.customerCars = applyExactReplace(
+      list,
+      (c) => `${c.make} · ${c.plateNo}`,
+      (c) => `${c.origin || '—'} → ${c.destination || '—'} · ${c.status}`
+    );
   }
 
   return {
     rows,
     counts,
+    removedIds,
     headerRowNum,
     headers: displayHeaders.length ? displayHeaders : headers,
     maxHeaderScan,
     autoCreatedDriversCount,
     dataRowsInFile: tableRows.length,
+    footerStoppedAtRow,
   };
 }
 
@@ -1986,13 +2194,26 @@ export function buildImportPlan(
     customerCars: [...current.customerCars],
   };
 
-  const { rows, counts, headerRowNum, headers, maxHeaderScan, autoCreatedDriversCount, dataRowsInFile } =
-    processSheetIntoState(target, workbook, sheetName, working, options);
+  const {
+    rows,
+    counts,
+    removedIds: sheetRemovedIds,
+    headerRowNum,
+    headers,
+    maxHeaderScan,
+    autoCreatedDriversCount,
+    dataRowsInFile,
+    footerStoppedAtRow,
+  } = processSheetIntoState(target, workbook, sheetName, working, options);
   const nextData: Partial<WorkspaceSnapshotData> = {};
-  if (counts.newCount > 0 || counts.updateCount > 0) {
-    const key = targetToSnapshotKey(target);
+  const removedIds: RemovedIdsMap = {};
+  const key = targetToSnapshotKey(target);
+  if (counts.newCount > 0 || counts.updateCount > 0 || counts.removeCount > 0) {
     // Assign typed slice safely
     (nextData as Record<string, unknown>)[key] = working[key];
+  }
+  if (sheetRemovedIds.length > 0) {
+    removedIds[key] = sheetRemovedIds;
   }
   if (autoCreatedDriversCount > 0) {
     nextData.drivers = working.drivers;
@@ -2003,11 +2224,13 @@ export function buildImportPlan(
     rows,
     counts,
     nextData,
+    removedIds,
     headerRowNum,
     headers,
     maxHeaderScan,
     autoCreatedDriversCount,
     dataRowsInFile,
+    footerStoppedAtRow,
   };
 }
 
@@ -2046,6 +2269,7 @@ export function buildWorkbookSyncPlan(
   const allRows: ImportPreviewRow[] = [];
   const totals = emptyCounts();
   const changedSet = new Set<ExcelImportTarget>();
+  const removedIds: RemovedIdsMap = {};
   let totalAutoCreatedDrivers = 0;
   let totalDataRowsInFile = 0;
 
@@ -2064,8 +2288,17 @@ export function buildWorkbookSyncPlan(
       });
       continue;
     }
-    const { rows, counts, headerRowNum, headers, maxHeaderScan, autoCreatedDriversCount, dataRowsInFile } =
-      processSheetIntoState(target, workbook, name, working, options);
+    const {
+      rows,
+      counts,
+      removedIds: sheetRemovedIds,
+      headerRowNum,
+      headers,
+      maxHeaderScan,
+      autoCreatedDriversCount,
+      dataRowsInFile,
+      footerStoppedAtRow,
+    } = processSheetIntoState(target, workbook, name, working, options);
     resultMap.set(name, {
       sheetName: name,
       target,
@@ -2075,16 +2308,23 @@ export function buildWorkbookSyncPlan(
       headers,
       maxHeaderScan,
       dataRowsInFile,
+      footerStoppedAtRow,
     });
     allRows.push(...rows);
     totals.newCount += counts.newCount;
     totals.updateCount += counts.updateCount;
     totals.unchangedCount += counts.unchangedCount;
     totals.skipCount += counts.skipCount;
+    totals.removeCount += counts.removeCount;
     totalAutoCreatedDrivers += autoCreatedDriversCount;
     totalDataRowsInFile += dataRowsInFile;
-    if (counts.newCount > 0 || counts.updateCount > 0) {
+    if (counts.newCount > 0 || counts.updateCount > 0 || counts.removeCount > 0) {
       changedSet.add(target);
+    }
+    if (sheetRemovedIds.length > 0) {
+      const key = targetToSnapshotKey(target);
+      const prev = removedIds[key] ?? [];
+      removedIds[key] = Array.from(new Set([...prev, ...sheetRemovedIds]));
     }
   }
   if (totalAutoCreatedDrivers > 0) {
@@ -2114,6 +2354,7 @@ export function buildWorkbookSyncPlan(
     rows: allRows,
     counts: totals,
     nextData,
+    removedIds,
     changedTargets: Array.from(changedSet),
     autoCreatedDriversCount: totalAutoCreatedDrivers,
     dataRowsInFile: totalDataRowsInFile,

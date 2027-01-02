@@ -1330,8 +1330,8 @@ export function SettingsView() {
               {updatePayload.status === 'available' && (
                 <div className="text-amber-800 font-medium">
                   {t(
-                    `New version v${updatePayload.version || ''} is available. Click Update & Restart — it updates in place and keeps you signed in.`,
-                    `يتوفر إصدار جديد v${updatePayload.version || ''}. اضغط تحديث وإعادة التشغيل للتحديث المباشر مع بقائك مسجلاً للدخول.`
+                    `New version v${updatePayload.version || ''} is available. Click Update & Restart — it reloads right inside this window without closing and keeps you signed in.`,
+                    `يتوفر إصدار جديد v${updatePayload.version || ''}. اضغط تحديث وإعادة التشغيل ليتم التطبيق مباشرة داخل نفس النافذة دون إغلاقها ودون تسجيل خروج.`
                   )}
                 </div>
               )}
@@ -1352,7 +1352,7 @@ export function SettingsView() {
               {updatePayload.status === 'installing' && (
                 <div className="flex items-center gap-2 text-emerald-700 font-medium">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  {t('Applying update and restarting automatically...', 'جارٍ تطبيق التحديث وإعادة التشغيل تلقائياً...')}
+                  {t('Applying update inside this window...', 'جارٍ تطبيق التحديث داخل هذه النافذة...')}
                 </div>
               )}
               {updatePayload.status === 'downloaded' && (
